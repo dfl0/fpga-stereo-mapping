@@ -2,10 +2,12 @@
 
 module main (
     input wire clk,
+    
     // debug
     input wire rst, // V17
     output wire init_error, // E19
-    
+    output wire [4:0] dbg_led, // LD0, LD2, LD3, LD4, LD5 (see DEBUG section)
+
     // uart
     output wire tx,
 
@@ -32,9 +34,10 @@ module main (
     localparam integer CROP_W = 8;
     localparam integer CROP_H = 8;
     wire camera1_ready;
+    wire camera1_init_done;
     wire [CROP_W*CROP_H*16-1:0] camera1_image;
     ov7670_controller #(
-        .XCLK_FREQ(10_000_000),
+        .XCLK_FREQ(25_000_000),
         .WIDTH(640),
         .HEIGHT(480),
         .CROP_W(CROP_W),
@@ -49,6 +52,7 @@ module main (
         .href(href),
         .vsync(vsync),
         .d(d),
+        .init_done(camera1_init_done),
         .frame_ready(camera1_ready),
         .image(camera1_image)
     );
@@ -126,5 +130,39 @@ module main (
             end
         end
     end
+
+    // DEBUG
+    // pclk/href/vsync are too fast to see on an LED, so each LED latches on once
+    // a rising edge has been seen and stays on until rst
+    (* ASYNC_REG = "TRUE" *) reg [1:0] dbg_pclk_s, dbg_href_s, dbg_vsync_s;
+    reg dbg_pclk_prev, dbg_href_prev, dbg_vsync_prev;
+    reg dbg_pclk_seen, dbg_href_seen, dbg_vsync_seen;
+    reg dbg_frame_toggle; // flips on every completed camera frame (blinks while frames flow)
+    always @(posedge clk) begin
+        if (rst) begin
+            dbg_pclk_s <= 0;
+            dbg_href_s <= 0;
+            dbg_vsync_s <= 0;
+            dbg_pclk_prev <= 0;
+            dbg_href_prev <= 0;
+            dbg_vsync_prev <= 0;
+            dbg_pclk_seen <= 0;
+            dbg_href_seen <= 0;
+            dbg_vsync_seen <= 0;
+            dbg_frame_toggle <= 0;
+        end else begin
+            dbg_pclk_s <= {dbg_pclk_s[0], pclk};
+            dbg_href_s <= {dbg_href_s[0], href};
+            dbg_vsync_s <= {dbg_vsync_s[0], vsync};
+            dbg_pclk_prev <= dbg_pclk_s[1];
+            dbg_href_prev <= dbg_href_s[1];
+            dbg_vsync_prev <= dbg_vsync_s[1];
+            if (dbg_pclk_s[1] && !dbg_pclk_prev) dbg_pclk_seen <= 1;
+            if (dbg_href_s[1] && !dbg_href_prev) dbg_href_seen <= 1;
+            if (dbg_vsync_s[1] && !dbg_vsync_prev) dbg_vsync_seen <= 1;
+            if (camera1_ready) dbg_frame_toggle <= ~dbg_frame_toggle;
+        end
+    end
+    assign dbg_led = {dbg_frame_toggle, camera1_init_done, dbg_vsync_seen, dbg_href_seen, dbg_pclk_seen};
 
 endmodule

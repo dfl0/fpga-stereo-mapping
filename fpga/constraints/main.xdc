@@ -3,6 +3,17 @@ set_property PACKAGE_PIN V17 [get_ports {rst}]
 	set_property IOSTANDARD LVCMOS33 [get_ports {rst}]
 set_property PACKAGE_PIN E19 [get_ports {init_error}]
 	set_property IOSTANDARD LVCMOS33 [get_ports {init_error}]
+# dbg_led: LD0 pclk seen, LD2 href seen, LD3 vsync seen, LD4 camera init done, LD5 frame toggle
+set_property PACKAGE_PIN U16 [get_ports {dbg_led[0]}]
+	set_property IOSTANDARD LVCMOS33 [get_ports {dbg_led[0]}]
+set_property PACKAGE_PIN U19 [get_ports {dbg_led[1]}]
+	set_property IOSTANDARD LVCMOS33 [get_ports {dbg_led[1]}]
+set_property PACKAGE_PIN V19 [get_ports {dbg_led[2]}]
+	set_property IOSTANDARD LVCMOS33 [get_ports {dbg_led[2]}]
+set_property PACKAGE_PIN W18 [get_ports {dbg_led[3]}]
+	set_property IOSTANDARD LVCMOS33 [get_ports {dbg_led[3]}]
+set_property PACKAGE_PIN U15 [get_ports {dbg_led[4]}]
+	set_property IOSTANDARD LVCMOS33 [get_ports {dbg_led[4]}]
 
 # Clock
 set_property PACKAGE_PIN W5 [get_ports {clk}]

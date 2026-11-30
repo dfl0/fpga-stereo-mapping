@@ -44,6 +44,7 @@ module ov7670_controller #(
     input wire [7:0] d,
 
     // module interface
+    output wire init_done, // high once the SCCB init sequence has finished
     output reg frame_ready, // 1 clk pulse when a full frame is stored
 
     // NOTE: TEMPORARY CROP
@@ -52,7 +53,6 @@ module ov7670_controller #(
 );
 
     // HOOKUP OV7670 INITIALIZER
-    wire init_done;
     ov7670_init #(.SCCB_FREQ(SCCB_FREQ)) init (
         .clk(clk),
         .rst(rst),
