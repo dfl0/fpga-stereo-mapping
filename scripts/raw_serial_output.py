@@ -64,6 +64,9 @@ def main():
                 if now - last_status >= 1.0:
                     print(f"-- {total_bytes:,} bytes received, {n} packets, "
                           f"{len(buf)} bytes waiting for the next MAGIC --")
+                    if n == 0 and buf:
+                        # no MAGIC found yet: show what is actually arriving
+                        print("   first bytes: " + " ".join(f"{b:02X}" for b in buf[:32]))
                     last_status = now
                 chunk = ser.read(ser.in_waiting or 1)
                 if not chunk:
