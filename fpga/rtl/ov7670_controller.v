@@ -2,20 +2,15 @@
 
 /*
 NOTES: 
-- For now, you have to change this module to match the video format you are receiving
+- You have to manually change this module to match the video res you are using
 - XCLK range for OV7670 is 10-48 Mhz
     - Higher FREQ is faster but harder for FPGA to keep track (since pclk is so fast)
     - 25 Mhz gives 30fps for VGA and QQVGA so thats a good target
 - SCCB upper bound for freq is 400Khz
 - Since the camera signals are different clock, we have to synchronize them
-- Output reg "ready" signals if image is ready to read
-
-TODO:
-- might be useful to add an error state for debugging
-    - implement index-out-of-bounds for cur_row and cur_col
-- include a valid/start wire
-    - make this wire reset the camera and over
-- instead of integer for address/index, use actual widths for memory efficiency
+- Output is a raw byte stream + metadata (pixel_valid/pixel_byte/pixel_col/pixel_row)
+    - pixel_col counts bytes in the line (2 per pixel), pixel_row counts lines
+    - with the default UYVY order, odd pixel_col bytes are Y
 */
 
 module ov7670_controller #(
@@ -25,10 +20,8 @@ module ov7670_controller #(
     parameter integer WIDTH = 160,
     parameter integer HEIGHT = 120,
 
-    // NOTE: TEMPORARY CROP (set to middle 16x16 of QQVGA for now)
-    parameter integer CROP_W = 8,
-    parameter integer CROP_H = 8
-
+    parameter integer COL_CTR_W = $clog2(WIDTH*2),
+    parameter integer ROW_CTR_W = $clog2(HEIGHT)
 )(
     input wire clk,
     input wire rst,
@@ -45,12 +38,13 @@ module ov7670_controller #(
     input wire [7:0] d,
 
     // module interface
-    output wire init_done, // high once the SCCB init sequence has finished
-    output reg frame_ready, // 1 clk pulse when a full frame is stored
+    output reg frame_ready, // 1 clk pulse when a full frame has been streamed out
 
-    // NOTE: TEMPORARY CROP
-    // output reg [WIDTH*HEIGHT*16-1:0] image // 16 bits per pixel, row by row
-    output reg [CROP_W*CROP_H*16-1:0] image
+    // pixel byte stream
+    output reg pixel_valid, // 1 clk pulse per received byte
+    output reg [7:0] pixel_byte,
+    output reg [COL_CTR_W-1:0] pixel_col, // byte index in the line
+    output reg [ROW_CTR_W-1:0] pixel_row // line index in the frame
 );
 
     // HOOKUP OV7670 INITIALIZER
@@ -120,26 +114,18 @@ module ov7670_controller #(
     localparam STARTUP  = 1'b0,
                CAPTURE  = 1'b1;
     reg current_state;
-    integer cur_row, cur_col, byte_addr;
-    // switch back to this
-    // always @(*) byte_addr = cur_row*WIDTH*16 + (cur_col ^ 1)*8;
-    
-    // NOTE: TEMPORARY CROP CHANGES
-    integer crop_x, crop_y;
-    localparam integer CROP_X_MAX = WIDTH - CROP_W;
-    localparam integer CROP_Y_MAX = HEIGHT - CROP_H;
-    always @(*) byte_addr = (cur_row - crop_y)*CROP_W*16 + ((cur_col - 2*crop_x) ^ 1)*8;
-    wire in_crop = (cur_row >= crop_y) && (cur_row < crop_y + CROP_H) &&
-                   (cur_col >= 2*crop_x) && (cur_col < 2*(crop_x + CROP_W));
-
+    reg [COL_CTR_W-1:0] cur_col;
+    reg [ROW_CTR_W-1:0] cur_row;
     always @(posedge clk) begin
         if (rst) begin
             current_state <= STARTUP;
             frame_ready <= 0;
-            // DEBUG: added crops for now
-            crop_x <= 0;
-            crop_y <= 0;
+            pixel_valid <= 0;
+            cur_row <= 0;
+            cur_col <= 0;
         end else begin
+            frame_ready <= 0;
+            pixel_valid <= 0;
             case (current_state)
                 STARTUP: begin
                     if (init_done && vsync_rise) begin
@@ -154,23 +140,14 @@ module ov7670_controller #(
                         frame_ready <= 1;
                         cur_row <= 0;
                         cur_col <= 0;
-                        frame_ready <= 1;
-                        // DEBUG: update the crop counter as well
-                        if (crop_x == CROP_X_MAX) crop_x <= 0;
-                        else crop_x <= crop_x + 1;
-                        if (crop_y == CROP_Y_MAX) crop_y <= 0;
-                        else crop_y <= crop_y + 1;
-                    end else begin
-                        // frame not ready yet
-                        frame_ready <= 0;
                     end
-
                     // if we received a new byte for current row
                     if (byte_valid) begin
+                        pixel_valid <= 1;
+                        pixel_byte <= d_sample;
+                        pixel_col <= cur_col;
+                        pixel_row <= cur_row;
                         cur_col <= cur_col + 1;
-                        // image[byte_addr +: 8] <= d;
-                        // DEBUG: TEMPORARY CROP UUPDATE 
-                        if (in_crop) image[byte_addr +: 8] <= d_sample;
                     end
                     // done reading current row
                     if (href_fall) begin
