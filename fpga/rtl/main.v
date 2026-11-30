@@ -67,7 +67,7 @@ module main (
     wire cam1_frame_avail;
     wire [63:0] cam1_frame_ts;
     wire [7:0] cam1_rdata;
-    wire cam1_release;
+    reg cam1_release;
     camera_reader #(
         .XCLK_FREQ(XCLK_FREQ),
         .TEST_PATTERN(TEST_PATTERN),
@@ -95,7 +95,7 @@ module main (
     wire cam2_frame_avail;
     wire [63:0] cam2_frame_ts;
     wire [7:0] cam2_rdata;
-    wire cam2_release;
+    reg cam2_release;
     camera_reader #(
         .XCLK_FREQ(XCLK_FREQ),
         .TEST_PATTERN(TEST_PATTERN),
@@ -177,14 +177,37 @@ module main (
     );
 
     // SCHEDULER
-    // NOTE: temporary, IMU packets only (camera rows + frame release come next)
-    assign cam1_release = 0;
-    assign cam2_release = 0;
+    // picks the next packet every time the uart controller is ready:
+    //   1. IMU reading waiting -> send it (IMU always first)
+    //   2. otherwise send the next row of a camera with a frame, alternating cam1/cam2
+    // after a camera's last row has been sent, its frame is released so the next one can swap in
     reg imu_pending;
+    reg cam1_done, cam2_done; // last row sent, waiting for the packet to finish before release
+    reg last_cam_was_cam1;    // for alternating between cameras
+
+    // a camera can send if it has a frame that isn't finished or being released
+    wire cam1_can_send = cam1_frame_avail && !cam1_done && !cam1_release;
+    wire cam2_can_send = cam2_frame_avail && !cam2_done && !cam2_release;
+
+    // DECISION (what to start this clk)
     always @(*) begin
-        uart_start = imu_pending && uart_ready;
+        uart_start = 0;
         uart_cmd = CMD_IMU;
+        if (uart_ready) begin
+            if (imu_pending) begin
+                uart_start = 1;
+                uart_cmd = CMD_IMU;
+            end else if (cam1_can_send && (!cam2_can_send || !last_cam_was_cam1)) begin
+                uart_start = 1;
+                uart_cmd = CMD_CAM1;
+            end else if (cam2_can_send) begin
+                uart_start = 1;
+                uart_cmd = CMD_CAM2;
+            end
+        end
     end
+
+    // BOOKKEEPING (pending flags, row counters, frame release)
     always @(posedge clk) begin
         if (rst) begin
             imu_pending <= 0;
@@ -192,9 +215,51 @@ module main (
             imu_data <= 0;
             cam1_row <= 0;
             cam2_row <= 0;
+            cam1_done <= 0;
+            cam2_done <= 0;
+            cam1_release <= 0;
+            cam2_release <= 0;
+            last_cam_was_cam1 <= 0;
         end else begin
-            if (uart_start)
-                imu_pending <= 0;
+            cam1_release <= 0;
+            cam2_release <= 0;
+
+            // packet started: update whatever it was sent for
+            if (uart_start) begin
+                case (uart_cmd)
+                    CMD_IMU: begin
+                        imu_pending <= 0;
+                    end
+                    CMD_CAM1: begin
+                        last_cam_was_cam1 <= 1;
+                        if (cam1_row == HEIGHT - 1)
+                            cam1_done <= 1;
+                        else
+                            cam1_row <= cam1_row + 1;
+                    end
+                    CMD_CAM2: begin
+                        last_cam_was_cam1 <= 0;
+                        if (cam2_row == HEIGHT - 1)
+                            cam2_done <= 1;
+                        else
+                            cam2_row <= cam2_row + 1;
+                    end
+                endcase
+            end
+
+            // last row fully sent (uart ready again): release the frame, start over at row 0
+            if (uart_ready && cam1_done) begin
+                cam1_release <= 1;
+                cam1_done <= 0;
+                cam1_row <= 0;
+            end
+            if (uart_ready && cam2_done) begin
+                cam2_release <= 1;
+                cam2_done <= 0;
+                cam2_row <= 0;
+            end
+
+            // new IMU reading (after the clear above, so a reading on the start clk isn't lost)
             if (imu_done) begin
                 imu_ts <= time_us;
                 imu_data <= {accel_x, accel_y, accel_z, gyro_x, gyro_y, gyro_z};
