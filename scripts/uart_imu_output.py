@@ -8,9 +8,9 @@ Packets (see fpga/rtl/uart_controller.v, all multi-byte fields MSB first):
         - row pixels are YUV422, 2 bytes per pixel (UYVY order by default)
     MAGIC = A5 5A C3 3C, timestamps are microseconds since FPGA reset
 
-Window:
-    top:    camera 1 | camera 2, with fps / timestamp / rows below each image
-    bottom: accelerometer plot
+Windows:
+    Camera 1, Camera 2: image with fps / timestamp / rows below it
+    IMU: accelerometer plot
 
 ICM-20948 conversion (datasheet DS-000189 v1.5, Tables 1 & 2):
     accel [g] = ACCEL_OUT / Accel_Sensitivity
@@ -225,22 +225,22 @@ def main():
     reader = SerialReader()
     reader.start()
 
-    fig = plt.figure(figsize=(11, 8))
-    fig.canvas.manager.set_window_title("FPGA VIO")
-    grid = fig.add_gridspec(2, 2, height_ratios=[1.2, 1])
-    cam_axes = {TYPE_CAM1: fig.add_subplot(grid[0, 0]), TYPE_CAM2: fig.add_subplot(grid[0, 1])}
-    imu_axis = fig.add_subplot(grid[1, :])
-
-    # camera images, debug text goes in the x label below each image
-    cam_images = {}
-    for ptype, axis in cam_axes.items():
-        axis.set_title("Camera 1" if ptype == TYPE_CAM1 else "Camera 2")
+    # one window per camera, debug text goes in the x label below the image
+    cam_figs, cam_axes, cam_images = {}, {}, {}
+    for ptype, name in ((TYPE_CAM1, "Camera 1"), (TYPE_CAM2, "Camera 2")):
+        fig, axis = plt.subplots(figsize=(6, 5))
+        fig.canvas.manager.set_window_title(name)
+        axis.set_title(name)
         axis.set_xticks([])
         axis.set_yticks([])
         cam_images[ptype] = axis.imshow(np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8))
         axis.set_xlabel(cam_label(0, None, 0, 0), fontsize=9, family="monospace")
+        fig.tight_layout()
+        cam_figs[ptype], cam_axes[ptype] = fig, axis
 
-    # accelerometer plot
+    # IMU window: accelerometer plot
+    imu_fig, imu_axis = plt.subplots(figsize=(10, 4))
+    imu_fig.canvas.manager.set_window_title("IMU")
     line_x, = imu_axis.plot([], [], label="x")
     line_y, = imu_axis.plot([], [], label="y")
     line_z, = imu_axis.plot([], [], label="z")
@@ -250,7 +250,7 @@ def main():
     imu_axis.grid(True, alpha=0.3)
     imu_axis.legend(loc="upper left")
     imu_axis.set_title("IMU")
-    fig.tight_layout()
+    imu_fig.tight_layout()
 
     def update(_):
         cams, ax, ay, az, imu_ts, stats = reader.snapshot()
@@ -258,6 +258,7 @@ def main():
         for ptype, (image, fps, ts, rows, frames) in cams.items():
             cam_images[ptype].set_data(image)
             cam_axes[ptype].set_xlabel(cam_label(fps, ts, rows, frames), fontsize=9, family="monospace")
+            cam_figs[ptype].canvas.draw_idle()  # camera windows aren't driven by the animation
 
         xs = range(len(ax))
         line_x.set_data(xs, ax)
@@ -273,11 +274,12 @@ def main():
                             f"packets {stats['packets']:,}  resyncs {stats['resyncs']}",
                             fontsize=9, family="monospace")
 
+    # one timer (on the IMU window) refreshes all 3 windows
     # keep a reference, otherwise the animation gets garbage collected
-    _anim = FuncAnimation(fig, update, interval=PLOT_INTERVAL_MS, cache_frame_data=False)
+    _anim = FuncAnimation(imu_fig, update, interval=PLOT_INTERVAL_MS, cache_frame_data=False)
 
     try:
-        plt.show()   # close the window (or Ctrl+C) to stop
+        plt.show()   # close the IMU window (or Ctrl+C) to stop
     except KeyboardInterrupt:
         pass
     finally:

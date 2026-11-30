@@ -12,6 +12,8 @@ Packets (see fpga/rtl/uart_controller.v, all multi-byte fields MSB first):
 Requirements: pyserial
 """
 
+import time
+
 import serial
 
 PORT = "COM7"
@@ -53,10 +55,20 @@ def main():
             print(f"Listening on {PORT} at {BAUD_RATE} baud (8N1). Press Ctrl+C to stop.\n")
             buf = bytearray()
             n = 0
+            total_bytes = 0
+            last_status = time.perf_counter()
             while True:
+                # status line every second, so "nothing printed" can be told apart
+                # from "no bytes at all" and "bytes but no MAGIC found"
+                now = time.perf_counter()
+                if now - last_status >= 1.0:
+                    print(f"-- {total_bytes:,} bytes received, {n} packets, "
+                          f"{len(buf)} bytes waiting for the next MAGIC --")
+                    last_status = now
                 chunk = ser.read(ser.in_waiting or 1)
                 if not chunk:
                     continue
+                total_bytes += len(chunk)
                 buf.extend(chunk)
                 # a packet is complete once the NEXT magic shows up
                 while True:
