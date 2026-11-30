@@ -80,30 +80,42 @@ module ov7670_controller #(
     end
 
     // SYNCHRONIZATION + EVENTS
-    (* ASYNC_REG = "TRUE" *) reg [1:0] pclk_s;
+    // clk edge after PCLK rose, inside the camera's data-valid window.
+    (* ASYNC_REG = "TRUE" *) reg [1:0] pclk_s, href_s, vsync_s;
+    (* ASYNC_REG = "TRUE" *) reg [7:0] d_s0, d_s1;
     reg pclk_prev, href_prev, vsync_prev;
     wire pclk_rise = pclk_s[1] && !pclk_prev;
+    wire href_sample = href_s[1];
+    wire vsync_sample = vsync_s[1];
+    wire [7:0] d_sample = d_s1;
     always @(posedge clk) begin
         if (rst) begin
-            pclk_s <= 2'b0;
-            pclk_prev <= 1'b0;
-            href_prev <= 1'b0;
+            pclk_s     <= 2'b0;
+            href_s     <= 2'b0;
+            vsync_s    <= 2'b0;
+            d_s0       <= 8'b0;
+            d_s1       <= 8'b0;
+            pclk_prev  <= 1'b0;
+            href_prev  <= 1'b0;
             vsync_prev <= 1'b0;
         end else begin
-            pclk_prev <= pclk_s[1]; // update prev val
-            pclk_s <= {pclk_s[0], pclk}; // synchronize
-            // sample raw signals
+            pclk_s <= {pclk_s[0], pclk};
+            href_s <= {href_s[0], href};
+            vsync_s <= {vsync_s[0], vsync};
+            d_s0 <= d;
+            d_s1 <= d_s0;
+            pclk_prev <= pclk_s[1];
             if (pclk_rise) begin
-                href_prev <= href;
-                vsync_prev <= vsync;
+                href_prev <= href_sample;
+                vsync_prev <= vsync_sample;
             end
         end
     end
-    wire byte_valid = pclk_rise &&  href;
-    wire href_fall  = pclk_rise && !href  &&  href_prev;
-    wire vsync_rise = pclk_rise &&  vsync && !vsync_prev;
+    wire byte_valid = pclk_rise &&  href_sample;
+    wire href_fall  = pclk_rise && !href_sample && href_prev;
+    wire vsync_rise = pclk_rise && vsync_sample && !vsync_prev;
 
-    // VIDEO CAPTURE LOGI
+    // VIDEO CAPTURE LOGIC
     localparam STARTUP  = 1'b0,
                CAPTURE  = 1'b1;
     reg current_state;
@@ -113,8 +125,8 @@ module ov7670_controller #(
     
     // NOTE: TEMPORARY CROP CHANGES
     integer crop_x, crop_y;
-    localparam integer CROP_X_MAX = WIDTH - CROP_W - 1;
-    localparam integer CROP_Y_MAX = HEIGHT - CROP_H - 1;
+    localparam integer CROP_X_MAX = WIDTH - CROP_W;
+    localparam integer CROP_Y_MAX = HEIGHT - CROP_H;
     always @(*) byte_addr = (cur_row - crop_y)*CROP_W*16 + ((cur_col - 2*crop_x) ^ 1)*8;
     wire in_crop = (cur_row >= crop_y) && (cur_row < crop_y + CROP_H) &&
                    (cur_col >= 2*crop_x) && (cur_col < 2*(crop_x + CROP_W));
@@ -122,6 +134,7 @@ module ov7670_controller #(
     always @(posedge clk) begin
         if (rst) begin
             current_state <= STARTUP;
+            frame_ready <= 0;
             // DEBUG: added crops for now
             crop_x <= 0;
             crop_y <= 0;
@@ -156,7 +169,7 @@ module ov7670_controller #(
                         cur_col <= cur_col + 1;
                         // image[byte_addr +: 8] <= d;
                         // DEBUG: TEMPORARY CROP UUPDATE 
-                        if (in_crop) image[byte_addr +: 8] <= d;
+                        if (in_crop) image[byte_addr +: 8] <= d_sample;
                     end
                     // done reading current row
                     if (href_fall) begin

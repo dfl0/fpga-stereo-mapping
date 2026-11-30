@@ -22,7 +22,7 @@ set_property PACKAGE_PIN G2 [get_ports {miso}]
 # PMOD pins (camera1)
 # control/sync on JB
 # setup pull up resistors on sio_d (does sio_c too for now)
-set_property -dict { PACKAGE_PIN A14 IOSTANDARD LVCMOS33 PULLUP TRUE } [get_ports {sio_c}]
+set_property -dict { PACKAGE_PIN A14 IOSTANDARD LVCMOS33 } [get_ports {sio_c}]
 set_property -dict { PACKAGE_PIN A16 IOSTANDARD LVCMOS33 PULLUP TRUE } [get_ports {sio_d}]
 set_property -dict { PACKAGE_PIN B15 IOSTANDARD LVCMOS33 } [get_ports {vsync}]
 set_property -dict { PACKAGE_PIN B16 IOSTANDARD LVCMOS33 } [get_ports {href}]
