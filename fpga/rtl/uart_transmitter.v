@@ -4,16 +4,14 @@
 NOTES
 - Supports max 12Mbaud (limited by Basys3's onboard FTH2332 chip)
     - No check included, up to module user
+    - BAUD_FREQ is rounded down, so 12Mbaud actually runs at 100M/8 = 12.5Mbaud
 - User guide
-    - Wait until ready is 1 again to send next byte
-    - Send next byte by setting start to 1
-    - Wait until valid is 1 to send again
+    - Wait until ready is 1, then set start to 1 for one clk with data valid on that same clk
+    - data is latched on that clk, so it can change right after
+    - valid pulses for 1 clk when the byte (incl. stop bit) has been fully sent
 - Hardcoded constants:
     - 8 bits of data
-    - 10 bits transmitted per uart packet
-
-QUESTIONS
-- Is valid even necessary? Could be adding an extra clock cycle.
+    - 10 bits transmitted per uart packet (start + 8 data + stop), each exactly 1 baud period
 */
 
 module uart_transmitter #(
@@ -31,71 +29,59 @@ module uart_transmitter #(
     input wire [7:0] data
 );
     // constants
-    localparam [1:0] READY    = 2'b00,
-                     LOAD     = 2'b01,
-                     TRANSMIT = 2'b10; 
+    localparam READY    = 1'b0,
+               TRANSMIT = 1'b1;
     localparam integer CLK_HZ = 100_000_000;
     localparam integer BAUD_FREQ = CLK_HZ / BAUD_RATE;
 
     // internal
-    reg [31:0] baud_counter;
-    reg [3:0] data_index;
+    reg [$clog2(BAUD_FREQ):0] baud_counter;
+    reg [3:0] bit_index; // bit currently on the tx line
     reg [9:0] uart_packet;
-    reg [1:0] current_state;
+    reg current_state;
 
     // procedural
     always @(posedge clk) begin
         if (rst) begin
-            ready <= 0;
+            ready <= 1;
             tx <= 1;
             valid <= 0;
             current_state <= READY;
         end else begin
+            valid <= 0;
             case (current_state)
                 READY: begin
-                    // can recieve a new packet now
-                    ready <= 1;
-                    // tx set default to 1 in uart
+                    // line idles high until a byte comes in
                     tx <= 1;
-                    if (start == 1) begin
-                        current_state <= LOAD;
+                    if (start) begin
+                        // latch the byte and put the start bit on the line right away
+                        uart_packet <= {1'b1, data, 1'b0}; // stop, data (LSB first), start
+                        tx <= 0;
+                        bit_index <= 0;
+                        baud_counter <= 0;
+                        ready <= 0;
+                        current_state <= TRANSMIT;
                     end
                 end
-                LOAD: begin
-                    // lock receiving
-                    ready <= 0;
-                    valid <= 0;
-                    // prepare the uart packet
-                    uart_packet[8:1] <= data;
-                    uart_packet[0] <= 0; // start bit always 0
-                    uart_packet[9] <= 1; // stop bit always 1
-                    // get ready to transmit
-                    data_index <= 0;
-                    baud_counter <= 0;
-                    current_state <= TRANSMIT;
-                end
                 TRANSMIT: begin
-                    // transmit using BAUD_RATE frequency
-                    if (baud_counter == (BAUD_FREQ - 1)) begin
-                        tx <= uart_packet[data_index];
-                        data_index <= data_index + 1;
+                    // hold each bit for one full BAUD_FREQ period
+                    if (baud_counter == BAUD_FREQ - 1) begin
                         baud_counter <= 0;
-                        // if this was the last byte
-                        if (data_index == 9) begin
+                        if (bit_index == 9) begin
+                            // stop bit has been held a full period, byte done
                             valid <= 1;
+                            ready <= 1;
                             current_state <= READY;
+                        end else begin
+                            tx <= uart_packet[bit_index + 1];
+                            bit_index <= bit_index + 1;
                         end
-                    // wait until next BAUD_RATE cycle
                     end else begin
                         baud_counter <= baud_counter + 1;
                     end
                 end
-                // should theoretically never reach here
-                default: begin
-                    current_state <= READY;
-                end
             endcase
-        end 
+        end
     end
 
 endmodule
