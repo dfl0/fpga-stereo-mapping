@@ -31,7 +31,9 @@ set_property PACKAGE_PIN G2 [get_ports {miso}]
 	set_property IOSTANDARD LVCMOS33 [get_ports {miso}]
 
 # ===== PMOD JB =====
-# JB1 (unused)
+# JB1
+set_property PACKAGE_PIN A14 [get_ports {cam_pwdn}]
+	set_property IOSTANDARD LVCMOS33 [get_ports {cam_pwdn}]
 # JB2
 set_property PACKAGE_PIN A16 [get_ports {d[0]}]
 	set_property IOSTANDARD LVCMOS33 [get_ports {d[0]}]
@@ -41,7 +43,9 @@ set_property PACKAGE_PIN B15 [get_ports {d[2]}]
 # JB4
 set_property PACKAGE_PIN B16 [get_ports {d[4]}]
 	set_property IOSTANDARD LVCMOS33 [get_ports {d[4]}]
-# JB7 (unused)
+# JB7
+set_property PACKAGE_PIN A15 [get_ports {cam_reset_n}]
+	set_property IOSTANDARD LVCMOS33 [get_ports {cam_reset_n}]
 # JB8
 set_property PACKAGE_PIN A17 [get_ports {d[1]}]
 	set_property IOSTANDARD LVCMOS33 [get_ports {d[1]}]

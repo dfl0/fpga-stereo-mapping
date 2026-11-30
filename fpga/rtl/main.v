@@ -19,12 +19,16 @@ module main (
     output wire sio_c,
     inout wire sio_d,
     output wire xclk,
+    output wire cam_reset_n,
+    output wire cam_pwdn,
     input wire pclk,
     input wire href,
     input wire vsync,
     input wire [7:0] d
 );
     // CAMERA HOOKUP
+    assign cam_reset_n = 1'b1;
+    assign cam_pwdn = 1'b0;
     localparam integer CROP_W = 8;
     localparam integer CROP_H = 8;
     wire camera1_ready;
