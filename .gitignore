@@ -2,3 +2,4 @@ build/
 .Xil/
 viv
 sim/
+__pycache__

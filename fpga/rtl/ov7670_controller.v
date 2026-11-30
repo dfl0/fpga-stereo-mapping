@@ -48,6 +48,7 @@ module ov7670_controller #(
 );
 
     // HOOKUP OV7670 INITIALIZER
+    wire init_done;
     ov7670_init #(.SCCB_FREQ(SCCB_FREQ), .TEST_PATTERN(TEST_PATTERN)) init (
         .clk(clk),
         .rst(rst),
