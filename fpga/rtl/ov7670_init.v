@@ -1,16 +1,21 @@
 `timescale 1ns/1ps
 
 /*
-NOTES: 
+NOTES:
 - This modules job is to just initialize the camera
-- Does not implicitly start on RST, user has to set start manually
+- Starts automatically on RST release
 - Interface
-    - "start" tells module to start initialization sequence
     - "done" indicates that startup has finished
+- Output format: QQVGA (160x120) YUV422, byte order U0 Y0 V0 Y1 (UYVY, the default TSLB)
+- Only the minimal registers are written (see REGISTER TABLE); add more groups later if the
+  image needs it (window, AGC/AEC limits, color matrix, Linux driver "magic" values)
+- Sequence: 2 ms powerup wait -> COM7 soft reset -> 10 ms wait -> write register table -> DONE
+- TEST_PATTERN = 1 turns on the 8-bar color pattern (last table entry) for debugging
 */
 
 module ov7670_init #(
-    parameter integer SCCB_FREQ = 200_000
+    parameter integer SCCB_FREQ = 200_000,
+    parameter integer TEST_PATTERN = 0
 )(
     input wire clk,
     input wire rst,
@@ -39,12 +44,30 @@ module ov7670_init #(
         .ready(writer_ready)
     );
 
+    // REGISTER TABLE {addr, data}
+    // cycle through the different configuration registers needed
+    localparam integer NUM_REGS = 6;
+    reg [15:0] rom_entry;
+    reg [7:0] rom_idx;
+    always @(*) begin
+        case (rom_idx)
+            8'd0: rom_entry = 16'h0C04; // COM3   enable downsample/crop/window
+            8'd1: rom_entry = 16'h3E1A; // COM14  manual scaling, PCLK /4
+            8'd2: rom_entry = 16'h7222; // SCALING_DCWCTR  downsample /4 horizontal and vertical
+            8'd3: rom_entry = 16'h73F2; // SCALING_PCLK_DIV /4 (must match COM14)
+            8'd4: rom_entry = 16'hA202; // SCALING_PCLK_DELAY
+            // set color bars if TEST_PATTERN = 1
+            8'd5: rom_entry = TEST_PATTERN ? 16'h71B5 : 16'h7135;
+            default: rom_entry = 16'hFFFF;
+        endcase
+    end
+
     // STATE MACHINE
     localparam [2:0]    RESET_CAM = 3'd0,
                         RESET_CAM_WAIT = 3'd1,
                         WAIT_10_MS = 3'd2,
-                        SET_COLOR_BAR = 3'd3,
-                        SET_COLOR_BAR_WAIT = 3'd4,
+                        WRITE_REG = 3'd3,
+                        WRITE_REG_WAIT = 3'd4,
                         DONE = 3'd5,
                         POWERUP_WAIT = 3'd6;
     reg [2:0] current_state;
@@ -60,6 +83,7 @@ module ov7670_init #(
             current_state <= POWERUP_WAIT;
             timer_ctr <= 0;
             writer_valid <= 0;
+            rom_idx <= 0;
         end else begin
             case (current_state)
                 POWERUP_WAIT: begin
@@ -72,7 +96,7 @@ module ov7670_init #(
                 RESET_CAM: begin
                     if (writer_ready) begin
                         reg_addr <= 8'h12;
-                        write_data <= 8'h80;
+                        write_data <= 8'h80; // COM7 soft reset, all registers back to default
                         writer_valid <= 1;
                         current_state <= RESET_CAM_WAIT;
                     end
@@ -87,30 +111,33 @@ module ov7670_init #(
                 end
                 WAIT_10_MS: begin
                     if (timer_ctr == CYCLES_10_MILLIS-1) begin
-                        current_state <= SET_COLOR_BAR;
+                        rom_idx <= 0;
+                        current_state <= WRITE_REG;
                     end else begin
                         timer_ctr <= timer_ctr + 1;
                     end
                 end
-                SET_COLOR_BAR: begin
-                    if (writer_ready) begin
-                        reg_addr <= 8'h71;
-                        write_data <= 8'hB5;
+                WRITE_REG: begin
+                    if (rom_idx == NUM_REGS) begin
+                        current_state <= DONE;
+                    end else if (writer_ready) begin
+                        reg_addr <= rom_entry[15:8];
+                        write_data <= rom_entry[7:0];
                         writer_valid <= 1;
-                        current_state <= SET_COLOR_BAR_WAIT;
+                        current_state <= WRITE_REG_WAIT;
                     end
                 end
-                SET_COLOR_BAR_WAIT: begin
+                WRITE_REG_WAIT: begin
                     writer_valid <= 0;
                     if (writer_ready && !writer_valid) begin
-                        current_state <= DONE;
+                        rom_idx <= rom_idx + 1;
+                        current_state <= WRITE_REG;
                     end
                 end
-                // stay here until rst; without this DONE fell into default and re-ran init forever
                 DONE: begin
                 end
                 default: begin
-                    current_state <= RESET_CAM;
+                    current_state <= POWERUP_WAIT;
                 end
             endcase
         end

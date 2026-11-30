@@ -21,6 +21,7 @@ TODO:
 module ov7670_controller #(
     parameter integer XCLK_FREQ = 24_000_000,
     parameter integer SCCB_FREQ = 200_000,
+    parameter integer TEST_PATTERN = 0, // set 1 for color bar
     parameter integer WIDTH = 160,
     parameter integer HEIGHT = 120,
 
@@ -53,7 +54,7 @@ module ov7670_controller #(
 );
 
     // HOOKUP OV7670 INITIALIZER
-    ov7670_init #(.SCCB_FREQ(SCCB_FREQ)) init (
+    ov7670_init #(.SCCB_FREQ(SCCB_FREQ), .TEST_PATTERN(TEST_PATTERN)) init (
         .clk(clk),
         .rst(rst),
         .sio_c(sio_c),

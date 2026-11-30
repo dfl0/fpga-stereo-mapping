@@ -43,8 +43,8 @@ module main (
     wire [CROP_W*CROP_H*16-1:0] camera1_image;
     ov7670_controller #(
         .XCLK_FREQ(25_000_000),
-        .WIDTH(640),
-        .HEIGHT(480),
+        .WIDTH(160),
+        .HEIGHT(120),
         .CROP_W(CROP_W),
         .CROP_H(CROP_H)
     ) camera1 (
@@ -69,8 +69,8 @@ module main (
     wire [CROP_W*CROP_H*16-1:0] camera2_image;
     ov7670_controller #(
         .XCLK_FREQ(25_000_000),
-        .WIDTH(640),
-        .HEIGHT(480),
+        .WIDTH(160),
+        .HEIGHT(120),
         .CROP_W(CROP_W),
         .CROP_H(CROP_H)
     ) camera2 (
@@ -125,7 +125,7 @@ module main (
     wire uart_ready;
     wire uart_start = imu_pending && uart_ready;
     uart_controller #(
-        .BAUD_RATE(2_000_000),
+        .BAUD_RATE(12_000_000),
         .FRAME_SIZE(FRAME_SIZE)
     ) uart(
         .clk(clk),
