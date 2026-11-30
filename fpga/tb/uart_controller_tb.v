@@ -3,14 +3,14 @@
 // Sends packets through uart_controller and decodes the tx line byte by byte.
 // Checks:
 // - IMU packet: all 25 bytes match, data is latched on start, ready drops during the packet
-// - CAM packets: header + 320 row bytes read from a fake frame buffer with 1 clk read latency
+// - CAM packets: header + 160 row bytes (Y-ONLY) read from a fake frame buffer with 1 clk read latency
 module uart_controller_tb;
     localparam integer BAUD_RATE = 12_000_000;
     localparam integer BAUD_FREQ = 100_000_000 / BAUD_RATE; // clks per bit
     localparam integer WIDTH = 160;
     localparam integer HEIGHT = 120;
-    localparam integer ROW_BYTES = WIDTH * 2;
-    localparam integer FRAME_BYTES = WIDTH * HEIGHT * 2;
+    localparam integer ROW_BYTES = WIDTH;            // Y-ONLY
+    localparam integer FRAME_BYTES = WIDTH * HEIGHT; // Y-ONLY
     localparam integer ADDR_W = $clog2(FRAME_BYTES);
 
     reg clk = 0;

@@ -3,13 +3,13 @@ Live viewer for the FPGA UART stream: camera 1, camera 2 and the IMU acceleromet
 
 Packets (see fpga/rtl/uart_controller.v, all multi-byte fields MSB first):
     IMU: MAGIC(4) | 0x01 | imu_ts(8) | accel x/y/z, gyro x/y/z (6 x int16)  = 25 bytes
-    CAM: MAGIC(4) | 0x02 (cam1) / 0x03 (cam2) | frame_ts(8) | row(1) | row pixels  = 334 bytes
+    CAM: MAGIC(4) | 0x02 (cam1) / 0x03 (cam2) | frame_ts(8) | row(1) | row pixels  = 174 bytes
         - one packet per image row, rows of the same frame share frame_ts
-        - row pixels are YUV422, 2 bytes per pixel (UYVY order by default)
+        - Y-ONLY: row pixels are the Y (brightness) byte of each pixel, so images are grayscale
     MAGIC = A5 5A C3 3C, timestamps are microseconds since FPGA reset
 
 Windows:
-    Camera 1, Camera 2: image with fps / timestamp / rows below it
+    Cameras: camera 1 | camera 2 side by side, fps / timestamp / rows below each image
     IMU: accelerometer plot
 
 ICM-20948 conversion (datasheet DS-000189 v1.5, Tables 1 & 2):
@@ -34,8 +34,6 @@ BAUD_RATE = 12_000_000
 # --- Image settings: must match the FPGA ---
 WIDTH = 160
 HEIGHT = 120
-BYTE_ORDER = "UYVY"        # OV7670 default (TSLB); use "YUYV" if colors look wrong
-SHOW_GRAY = False          # True: show only Y (brightness)
 
 # --- IMU settings: must match what the FPGA writes to the ICM-20948 ---
 ACCEL_FS_SEL = 0           # 0: ±2 g, 1: ±4 g, 2: ±8 g, 3: ±16 g
@@ -51,7 +49,7 @@ FPS_AVERAGE = 10           # frames used for the fps estimate
 # --- Protocol ---
 MAGIC = bytes([0xA5, 0x5A, 0xC3, 0x3C])
 TYPE_IMU, TYPE_CAM1, TYPE_CAM2 = 0x01, 0x02, 0x03
-ROW_BYTES = WIDTH * 2
+ROW_BYTES = WIDTH           # Y-ONLY: 1 byte per pixel
 IMU_PACKET_BYTES = 4 + 1 + 8 + 12
 CAM_PACKET_BYTES = 4 + 1 + 8 + 1 + ROW_BYTES
 PACKET_BYTES = {TYPE_IMU: IMU_PACKET_BYTES, TYPE_CAM1: CAM_PACKET_BYTES, TYPE_CAM2: CAM_PACKET_BYTES}
@@ -59,22 +57,9 @@ IMU_STRUCT = struct.Struct(">Q6h")   # ts, ax, ay, az, gx, gy, gz
 CAM_STRUCT = struct.Struct(">QB")    # frame_ts, row
 
 
-def yuv422_to_rgb(raw: np.ndarray) -> np.ndarray:
-    """(HEIGHT, WIDTH*2) uint8 YUV422 -> (HEIGHT, WIDTH, 3) uint8 RGB."""
-    q = raw.reshape(HEIGHT, WIDTH // 2, 4).astype(np.float32)  # one group = 2 pixels
-    if BYTE_ORDER == "UYVY":
-        u, y0, v, y1 = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
-    else:  # YUYV
-        y0, u, y1, v = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
-    y = np.stack([y0, y1], axis=-1).reshape(HEIGHT, WIDTH)
-    if SHOW_GRAY:
-        return np.repeat(y[..., None], 3, axis=-1).astype(np.uint8)
-    u = np.repeat(u, 2, axis=1) - 128.0  # each U/V is shared by 2 pixels
-    v = np.repeat(v, 2, axis=1) - 128.0
-    r = y + 1.402 * v
-    g = y - 0.344136 * u - 0.714136 * v
-    b = y + 1.772 * u
-    return np.clip(np.stack([r, g, b], axis=-1), 0, 255).astype(np.uint8)
+def y_to_rgb(raw: np.ndarray) -> np.ndarray:
+    """(HEIGHT, WIDTH) uint8 Y (brightness) -> (HEIGHT, WIDTH, 3) uint8 gray RGB."""
+    return np.repeat(raw[..., None], 3, axis=-1)
 
 
 class Camera:
@@ -103,7 +88,7 @@ class Camera:
     def _finish(self):
         if self.ts is None:
             return
-        self.image = yuv422_to_rgb(self.rows)
+        self.image = y_to_rgb(self.rows)
         self.last_ts = self.ts
         self.last_rows = len(self.rows_seen)
         self.frames += 1
@@ -225,18 +210,19 @@ def main():
     reader = SerialReader()
     reader.start()
 
-    # one window per camera, debug text goes in the x label below the image
-    cam_figs, cam_axes, cam_images = {}, {}, {}
+    # cameras window: both feeds side by side, debug text in the x label below each image
+    cam_fig, (cam1_axis, cam2_axis) = plt.subplots(1, 2, figsize=(12, 5))
+    cam_fig.canvas.manager.set_window_title("Cameras")
+    cam_axes = {TYPE_CAM1: cam1_axis, TYPE_CAM2: cam2_axis}
+    cam_images = {}
     for ptype, name in ((TYPE_CAM1, "Camera 1"), (TYPE_CAM2, "Camera 2")):
-        fig, axis = plt.subplots(figsize=(6, 5))
-        fig.canvas.manager.set_window_title(name)
+        axis = cam_axes[ptype]
         axis.set_title(name)
         axis.set_xticks([])
         axis.set_yticks([])
         cam_images[ptype] = axis.imshow(np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8))
         axis.set_xlabel(cam_label(0, None, 0, 0), fontsize=9, family="monospace")
-        fig.tight_layout()
-        cam_figs[ptype], cam_axes[ptype] = fig, axis
+    cam_fig.tight_layout()
 
     # IMU window: accelerometer plot
     imu_fig, imu_axis = plt.subplots(figsize=(10, 4))
@@ -258,7 +244,7 @@ def main():
         for ptype, (image, fps, ts, rows, frames) in cams.items():
             cam_images[ptype].set_data(image)
             cam_axes[ptype].set_xlabel(cam_label(fps, ts, rows, frames), fontsize=9, family="monospace")
-            cam_figs[ptype].canvas.draw_idle()  # camera windows aren't driven by the animation
+        cam_fig.canvas.draw_idle()  # the cameras window isn't driven by the animation
 
         xs = range(len(ax))
         line_x.set_data(xs, ax)
@@ -274,12 +260,16 @@ def main():
                             f"packets {stats['packets']:,}  resyncs {stats['resyncs']}",
                             fontsize=9, family="monospace")
 
-    # one timer (on the IMU window) refreshes all 3 windows
+    # one timer (on the IMU window) refreshes both windows
     # keep a reference, otherwise the animation gets garbage collected
     _anim = FuncAnimation(imu_fig, update, interval=PLOT_INTERVAL_MS, cache_frame_data=False)
 
+    # closing either window closes both and stops the script
+    for fig in (cam_fig, imu_fig):
+        fig.canvas.mpl_connect("close_event", lambda _event: plt.close("all"))
+
     try:
-        plt.show()   # close the IMU window (or Ctrl+C) to stop
+        plt.show()   # close a window (or Ctrl+C) to stop
     except KeyboardInterrupt:
         pass
     finally:

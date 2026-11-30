@@ -4,12 +4,17 @@
 NOTES:
 - One camera: ov7670_controller + 2 frame buffers in block RAM (double buffering)
     - the write port and read port run independently on different farmes
-- Each frame buffer holds one complete frame, every byte (UYVY, 2 bytes per pixel)
-    - FRAME_BYTES = 160*120*2 = 38,400 bytes per frame buffer, ~10 BRAM36 each
+- Y-ONLY (design choice): each frame buffer holds only the Y (brightness) byte of every pixel
+    - the camera sends UYVY (2 bytes per pixel, odd bytes are Y), U/V (color) are dropped
+    - why: full UYVY is 38,400 bytes per frame and Vivado maps that to 16 BRAM36 (a 32K x 1
+      column per bit, plus a mostly empty second column), 4 frames = 64 > 50 on the basys 3
+    - Y-only is 19,200 bytes per frame = 8 BRAM36, 4 frames = 32 of 50, and half the UART traffic
+    - to go back to color: remove the Y-ONLY lines (FRAME_BYTES, is_y, waddr, write enable)
+    - if the camera byte order is changed to YUYV (TSLB), Y becomes the EVEN bytes (is_y)
 - Reader interface
     - when frame_avail goes high that means you can start reading
         - frame_ts is its timestamp
-    - input raddr which is the current read idx, the max val is WIDTH*HEIGH*2-1
+    - input raddr which is the current read idx (row*WIDTH + x), the max val is FRAME_BYTES-1
     - send a pulse to release_frame once the last byte is read
         - you start reading again when frame_avail goes up
 */
@@ -20,7 +25,8 @@ module camera_reader #(
     parameter integer TEST_PATTERN = 0, // set 1 for color bar
     parameter integer WIDTH = 160,
     parameter integer HEIGHT = 120,
-    parameter integer FRAME_BYTES = WIDTH * HEIGHT * 2, // NOTE: 2 bytes per pixel
+    // Y-ONLY: 1 byte (Y) per pixel
+    parameter integer FRAME_BYTES = WIDTH * HEIGHT,
     parameter integer COL_W = $clog2(WIDTH*2),
     parameter integer ROW_W = $clog2(HEIGHT),
     parameter integer ADDR_W = $clog2(FRAME_BYTES)
@@ -84,9 +90,13 @@ module camera_reader #(
     reg frame_idx;
 
     // WRITE PORT (camera side, runs every clk)
-    wire [ADDR_W-1:0] waddr = pixel_row * (WIDTH*2) + pixel_col; // byte index in the frame
+    // Y-ONLY: UYVY order, so the Y byte of each pixel is the odd byte of the line
+    wire is_y = pixel_col[0];
+    // Y-ONLY: pixel index in the frame (row*WIDTH + x, where x = pixel_col/2)
+    wire [ADDR_W-1:0] waddr = pixel_row * WIDTH + pixel_col[COL_W-1:1];
     always @(posedge clk) begin
-        if (pixel_valid) begin
+        // Y-ONLY: only Y bytes are written
+        if (pixel_valid && is_y) begin
             case (frame_idx)
                 1'b0: frame0[waddr] <= pixel_byte;
                 1'b1: frame1[waddr] <= pixel_byte;

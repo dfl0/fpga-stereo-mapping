@@ -11,7 +11,8 @@ NOTES
 - Packet types (all multi-byte fields are MSB first)
     - every packet starts with MAGIC = A5 5A C3 3C, so the receiver can find packet starts
     - IMU: MAGIC(4) | 0x01 | imu_ts(8) | imu_data(12) = 25 bytes
-    - CAM: MAGIC(4) | 0x02 (cam1) or 0x03 (cam2) | frame_ts(8) | row_idx(1) | row_data(WIDTH*2) = 334 bytes
+    - CAM: MAGIC(4) | 0x02 (cam1) or 0x03 (cam2) | frame_ts(8) | row_idx(1) | row_data(WIDTH) = 174 bytes
+        - Y-ONLY: row_data is the Y (brightness) byte of each pixel, see camera_reader
         - WIDTH will be 160 for QQVGA (our choice)
 */
 
@@ -21,7 +22,8 @@ module uart_controller #(
     // ensure this matches camera reader module interface
     parameter integer WIDTH = 160,
     parameter integer HEIGHT = 120,
-    parameter integer FRAME_BYTES = WIDTH * HEIGHT * 2,
+    // Y-ONLY: 1 byte per pixel, must match camera_reader
+    parameter integer FRAME_BYTES = WIDTH * HEIGHT,
     parameter integer ADDR_W = $clog2(FRAME_BYTES),
     parameter integer ROW_W = $clog2(HEIGHT) // row is sent as 1 byte, so HEIGHT <= 256
 )(
@@ -57,7 +59,8 @@ module uart_controller #(
                      TYPE_CAM1 = 8'h02,
                      TYPE_CAM2 = 8'h03;
     localparam integer IMU_PACKET_BYTES = 4 + 1 + 8 + 12; // magic | type | ts | imu
-    localparam integer ROW_BYTES = WIDTH * 2;
+    // Y-ONLY: a row is WIDTH Y bytes
+    localparam integer ROW_BYTES = WIDTH;
     localparam integer CAM_HEADER_BYTES = 4 + 1 + 8 + 1; // magic | type | ts | row
     localparam integer CAM_PACKET_BYTES = CAM_HEADER_BYTES + ROW_BYTES; // header | row pixels
 

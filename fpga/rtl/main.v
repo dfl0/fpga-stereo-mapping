@@ -42,7 +42,8 @@ module main (
     // Camera
     localparam integer WIDTH = 160; // QQVGA
     localparam integer HEIGHT = 120;
-    localparam integer FRAME_BYTES = WIDTH * HEIGHT * 2;
+    // Y-ONLY: 1 byte (Y) per pixel, see camera_reader
+    localparam integer FRAME_BYTES = WIDTH * HEIGHT;
     localparam integer ADDR_W = $clog2(FRAME_BYTES);
     localparam integer ROW_W = $clog2(HEIGHT);
     localparam TEST_PATTERN = 0;

@@ -7,7 +7,8 @@ so it also shows garbage / partial packets as they really arrived.
 
 Packets (see fpga/rtl/uart_controller.v, all multi-byte fields MSB first):
     IMU: MAGIC(4) | 0x01 | imu_ts(8) | imu_data(12)                      = 25 bytes
-    CAM: MAGIC(4) | 0x02/0x03 | frame_ts(8) | row(1) | row pixels(320)   = 334 bytes
+    CAM: MAGIC(4) | 0x02/0x03 | frame_ts(8) | row(1) | row pixels(160)   = 174 bytes
+         (Y-ONLY: 1 brightness byte per pixel)
 
 Requirements: pyserial
 """
@@ -22,7 +23,7 @@ MAGIC = bytes([0xA5, 0x5A, 0xC3, 0x3C])
 BYTES_PER_LINE = 16
 
 TYPE_NAMES = {0x01: "IMU", 0x02: "CAM1", 0x03: "CAM2"}
-EXPECTED_LEN = {0x01: 25, 0x02: 334, 0x03: 334}
+EXPECTED_LEN = {0x01: 25, 0x02: 174, 0x03: 174}
 
 
 def print_packet(n, packet: bytes):
