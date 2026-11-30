@@ -106,6 +106,9 @@ module ov7670_init #(
                         current_state <= DONE;
                     end
                 end
+                // stay here until rst; without this DONE fell into default and re-ran init forever
+                DONE: begin
+                end
                 default: begin
                     current_state <= RESET_CAM;
                 end
