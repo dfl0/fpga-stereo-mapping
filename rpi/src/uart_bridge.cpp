@@ -1,126 +1,419 @@
+// Bridge between the FPGA UART stream and the mapper (live_mapper reads our stdout).
+//
+// FPGA packets (fpga/rtl/uart_controller.v, all multi-byte fields MSB first):
+//   IMU: MAGIC(4) | 0x01 | imu_ts(8) | accel xyz, gyro xyz (6 x int16)            = 25 bytes
+//   CAM: MAGIC(4) | 0x02 (cam1) / 0x03 (cam2) | frame_ts(8) | row(1) | Y row(160) = 174 bytes
+//   MAGIC = A5 5A C3 3C, timestamps are microseconds since FPGA reset
+//   cameras send Y (brightness) only, one row per packet
+//
+// What the bridge does:
+//   1. stationary start: averages the first STATIONARY_SAMPLES IMU samples (keep the device
+//      still) to get gravity and gyro bias, then writes the FVIO_STREAM header
+//   2. builds each camera's frames from row packets (frames missing rows are dropped)
+//   3. pairs cam1 (left) and cam2 (right) frames whose timestamps are close
+//   4. writes IMU samples and stereo frames to stdout in timestamp order
+//      (the mapper rejects a frame older than an IMU sample it already processed, and a frame
+//      finishes arriving well after its timestamp, so IMU samples are held back IMU_DELAY_S)
+//
+// Usage:
+//   uart_bridge DEVICE [options]        live, e.g. /dev/ttyUSB1
+//   uart_bridge --capture FILE [options] replay a raw byte dump of the UART
+// Options (camera values are placeholders until the cameras are calibrated):
+//   --fx F --fy F --cx F --cy F   intrinsics in pixels at 160x120
+//   --baseline M                  distance between the cameras in meters
+//   --disparities N --block N     stereo matcher settings (N multiple of 16 / odd)
+//   --sgbm                        use SGBM instead of BM
+//   --max-skew-ms T               max timestamp difference for a left/right pair
+//   --swap                        cam2 is the left camera
+//   --baud B                      serial baud rate (default 12000000)
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
-#include <optional>
+#include <cstring>
+#include <deque>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 #include <vector>
 
+#include <asm/termbits.h>  // termios2 / BOTHER: custom baud rates like 12 Mbaud
 #include <fcntl.h>
-#include <termios.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
+
+#include <opencv2/imgproc.hpp>
 
 #include "stream_writer.hpp"
 
 namespace {
 
-constexpr std::array<uint8_t, 2> sync_bytes{0xab, 0xcd};
-constexpr size_t packet_size = 2 + 8 + 12 + 128;
+// PROTOCOL (must match the FPGA)
+constexpr std::array<uint8_t, 4> MAGIC{0xA5, 0x5A, 0xC3, 0x3C};
+constexpr uint8_t TYPE_IMU = 0x01, TYPE_CAM1 = 0x02, TYPE_CAM2 = 0x03;
+constexpr int WIDTH = 160, HEIGHT = 120;
+constexpr size_t HEADER_BYTES = 4 + 1 + 8;               // magic | type | ts
+constexpr size_t IMU_PACKET_BYTES = HEADER_BYTES + 12;   // + imu data
+constexpr size_t CAM_PACKET_BYTES = HEADER_BYTES + 1 + WIDTH;  // + row | Y row
 
-void serialError(const char* operation) {
+// IMU scale (must match the ICM-20948 config: ±2 g, ±250 dps)
+constexpr double ACCEL_SCALE = 9.80665 / 16384.0;       // LSB -> m/s²
+constexpr double GYRO_SCALE = CV_PI / (180.0 * 131.0);  // LSB -> rad/s
+
+// BRIDGE SETTINGS
+constexpr int STATIONARY_SAMPLES = 100;   // ~1 s at 100 Hz
+constexpr double IMU_DELAY_S = 0.25;      // how long IMU samples are held back for frames
+constexpr double STATS_PERIOD_S = 5.0;
+
+struct Options {
+    std::string device;
+    bool capture = false;
+    int baud = 12'000'000;
+    double fx = 140, fy = 140, cx = WIDTH / 2.0, cy = HEIGHT / 2.0;  // TODO: calibrate
+    double baseline = 0.06;                                          // TODO: measure
+    int disparities = 32, block = 11;
+    bool sgbm = false, swap = false;
+    double max_skew_s = 0.020;
+};
+
+void systemError(const char* operation) {
     throw std::system_error(errno, std::generic_category(), operation);
 }
 
-void configureSerial(int fd) {
-#ifdef B2000000
-    termios options{};
-    if (tcgetattr(fd, &options) < 0) serialError("read serial settings");
-    cfmakeraw(&options);
-    options.c_cflag &= ~(CSIZE | CSTOPB | PARENB | CRTSCTS);
-    options.c_cflag |= CS8 | CLOCAL | CREAD;
-    options.c_cc[VMIN] = 1;
-    options.c_cc[VTIME] = 0;
-    if (cfsetispeed(&options, B2000000) < 0 || cfsetospeed(&options, B2000000) < 0 ||
-        tcsetattr(fd, TCSANOW, &options) < 0) serialError("set serial settings");
-    if (tcflush(fd, TCIFLUSH) < 0) serialError("flush serial input");
-#else
-    (void)fd;
-    throw std::runtime_error("Live UART requires termios support for 2000000 baud; use --capture for replay");
-#endif
+// SERIAL SETUP
+// termios2 is used so any baud rate works (plain termios stops at 4 Mbaud)
+void configureSerial(int fd, int baud) {
+    termios2 tio{};
+    if (ioctl(fd, TCGETS2, &tio) < 0) systemError("read serial settings");
+    tio.c_iflag = 0;                                 // raw input
+    tio.c_oflag = 0;                                 // raw output
+    tio.c_lflag = 0;                                 // no echo / line editing
+    tio.c_cflag = CS8 | CREAD | CLOCAL | BOTHER;     // 8N1, no flow control, custom baud
+    tio.c_ispeed = tio.c_ospeed = static_cast<speed_t>(baud);
+    tio.c_cc[VMIN] = 1;
+    tio.c_cc[VTIME] = 0;
+    if (ioctl(fd, TCSETS2, &tio) < 0) systemError("set serial settings");
+    if (ioctl(fd, TCFLSH, TCIFLUSH) < 0) systemError("flush serial input");
 }
 
-int signedWord(const uint8_t* bytes) {
-    const int word = bytes[0] * 256 + bytes[1];
-    return word < 32768 ? word : word - 65536;
+uint64_t readU64(const uint8_t* p) {
+    uint64_t value = 0;
+    for (int i = 0; i < 8; ++i) value = (value << 8) | p[i];
+    return value;
 }
 
-mapping::StreamEvent decodeImu(const uint8_t* bytes, uint64_t time_us) {
-    mapping::StreamEvent event{};
-    event.kind = mapping::StreamEvent::Kind::Imu;
-    auto& sample = event.imu;
-    sample.time = time_us * 1e-6;
-    for (int i = 0; i < 3; ++i) {
-        sample.acceleration[i] = signedWord(bytes + 10 + 2 * i) * (9.80665 / 16384);
-        sample.angular_velocity[i] = signedWord(bytes + 16 + 2 * i) * (CV_PI / (180 * 131));
+int16_t readI16(const uint8_t* p) {
+    return static_cast<int16_t>((p[0] << 8) | p[1]);
+}
+
+// FRAME ASSEMBLY (one camera)
+struct CameraFrame {
+    uint64_t ts = 0;
+    cv::Mat y;  // HEIGHT x WIDTH, CV_8UC1
+};
+
+class CameraAssembler {
+public:
+    CameraAssembler() : rows_(HEIGHT, WIDTH, CV_8UC1) {}
+
+    // returns a complete frame when one finishes
+    std::optional<CameraFrame> addRow(uint64_t ts, int row, const uint8_t* data) {
+        std::optional<CameraFrame> done;
+        if (collecting_ && ts != ts_) done = finish();  // new frame started
+        if (!collecting_) {
+            collecting_ = true;
+            ts_ = ts;
+            seen_.assign(HEIGHT, false);
+            seen_count_ = 0;
+        }
+        if (row < HEIGHT) {
+            std::memcpy(rows_.ptr(row), data, WIDTH);
+            if (!seen_[row]) ++seen_count_;
+            seen_[row] = true;
+        }
+        if (row == HEIGHT - 1) {
+            auto last = finish();
+            if (last) done = last;
+        }
+        return done;
     }
-    return event;
-}
 
-void readPackets(int fd, bool capture) {
-    std::optional<uint64_t> last_time;
-    std::vector<uint8_t> buffer;
-    bool locked = false;
-    uint8_t chunk[4096];
-    for (;;) {
-        const ssize_t n = read(fd, chunk, sizeof(chunk));
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) serialError("read UART");
-        if (!n) {
-            if (!capture) throw std::runtime_error("Serial device disconnected");
-            if (!locked || !buffer.empty())
-                throw std::runtime_error("Incomplete or unrecognized UART capture");
+    int incomplete = 0;  // frames dropped for missing rows
+
+private:
+    std::optional<CameraFrame> finish() {
+        collecting_ = false;
+        if (seen_count_ != HEIGHT) {
+            ++incomplete;
+            return std::nullopt;
+        }
+        return CameraFrame{ts_, rows_.clone()};
+    }
+
+    cv::Mat rows_;
+    std::vector<bool> seen_;
+    int seen_count_ = 0;
+    uint64_t ts_ = 0;
+    bool collecting_ = false;
+};
+
+// BRIDGE
+class Bridge {
+public:
+    explicit Bridge(const Options& options) : opt_(options) {}
+
+    // parse every complete packet in buffer (consumes bytes in place)
+    void parse(std::vector<uint8_t>& buffer) {
+        size_t pos = 0;
+        for (;;) {
+            auto magic = std::search(buffer.begin() + pos, buffer.end(), MAGIC.begin(), MAGIC.end());
+            size_t start = magic - buffer.begin();
+            if (magic == buffer.end()) {
+                // keep a possible partial magic at the end
+                start = buffer.size() >= MAGIC.size() - 1 ? buffer.size() - (MAGIC.size() - 1) : 0;
+                skipped_ += start - pos;
+                pos = start;
+                break;
+            }
+            if (start > pos) {
+                skipped_ += start - pos;
+                ++resyncs_;
+            }
+            pos = start;
+            if (buffer.size() - pos < MAGIC.size() + 1) break;  // wait for the type byte
+            const uint8_t type = buffer[pos + MAGIC.size()];
+            size_t size = 0;
+            if (type == TYPE_IMU) size = IMU_PACKET_BYTES;
+            else if (type == TYPE_CAM1 || type == TYPE_CAM2) size = CAM_PACKET_BYTES;
+            if (!size) {  // not a real packet start
+                ++pos;
+                ++skipped_;
+                ++resyncs_;
+                continue;
+            }
+            if (buffer.size() - pos < size) break;  // wait for the rest of the packet
+            handlePacket(type, buffer.data() + pos);
+            pos += size;
+        }
+        buffer.erase(buffer.begin(), buffer.begin() + pos);
+    }
+
+    // end of a capture: write the IMU samples still held back
+    void finish() {
+        if (started_) flushImu(latest_imu_s_);
+    }
+
+    void printStats(bool force = false) {
+        if (!force && latest_imu_s_ - last_stats_s_ < STATS_PERIOD_S) return;
+        last_stats_s_ = latest_imu_s_;
+        std::cerr << "[bridge] t=" << latest_imu_s_ << "s  imu " << imu_count_
+                  << "  frames cam1 " << frames_[0] << " cam2 " << frames_[1]
+                  << "  pairs " << pairs_ << "  dropped: incomplete "
+                  << cams_[0].incomplete + cams_[1].incomplete << " unpaired " << unpaired_
+                  << " late " << late_ << "  resyncs " << resyncs_ << '\n';
+    }
+
+private:
+    void handlePacket(uint8_t type, const uint8_t* p) {
+        const uint64_t ts = readU64(p + MAGIC.size() + 1);
+        const uint8_t* body = p + HEADER_BYTES;
+        if (type == TYPE_IMU) {
+            handleImu(ts, body);
+        } else {
+            const int cam = (type == TYPE_CAM1) ? 0 : 1;
+            if (auto frame = cams_[cam].addRow(ts, body[0], body + 1)) {
+                ++frames_[cam];
+                handleFrame(cam, std::move(*frame));
+            }
+        }
+    }
+
+    // IMU
+    void handleImu(uint64_t ts, const uint8_t* body) {
+        const double t = ts * 1e-6;
+        if (have_imu_ && t <= latest_imu_s_) return;  // out of order / FPGA reset
+        have_imu_ = true;
+        latest_imu_s_ = t;
+        ++imu_count_;
+
+        mapping::ImuSample s{};
+        s.time = t;
+        for (int i = 0; i < 3; ++i) {
+            s.acceleration[i] = readI16(body + 2 * i) * ACCEL_SCALE;
+            s.angular_velocity[i] = readI16(body + 6 + 2 * i) * GYRO_SCALE;
+        }
+
+        // stationary start: average, then write the header
+        if (!started_) {
+            accel_sum_ += s.acceleration;
+            gyro_sum_ += s.angular_velocity;
+            if (++stationary_count_ < STATIONARY_SAMPLES) return;
+            writeHeader(t);
             return;
         }
-        buffer.insert(buffer.end(), chunk, chunk + n);
-        while (buffer.size() >= packet_size) {
-            if (!locked) {
-                auto marker = std::search(buffer.begin(), buffer.end(),
-                                          sync_bytes.begin(), sync_bytes.end());
-                if (marker == buffer.end() && buffer.back() == sync_bytes[0]) --marker;
-                buffer.erase(buffer.begin(), marker);
-                if (buffer.size() < packet_size + sync_bytes.size()) break;
-                if (!std::equal(sync_bytes.begin(), sync_bytes.end(), buffer.begin() + packet_size)) {
-                    buffer.erase(buffer.begin());
-                    continue;
-                }
-                locked = true;
-            }
-            if (!std::equal(sync_bytes.begin(), sync_bytes.end(), buffer.begin())) {
-                throw std::runtime_error("Lost UART packet alignment; restart the bridge");
-            }
-            uint64_t time = 0;
-            for (int i = 2; i < 10; ++i) time = (time << 8) | buffer[i];
-            if (last_time && time <= *last_time)
-                throw std::runtime_error("FPGA timestamp did not advance; restart after an FPGA reset");
-            last_time = time;
-            if (!writeStreamEvent(std::cout, decodeImu(buffer.data(), time)) || !std::cout.flush())
-                throw std::runtime_error("Cannot write mapper stream");
-            buffer.erase(buffer.begin(), buffer.begin() + packet_size);
-        }
+
+        s.angular_velocity -= gyro_bias_;
+        imu_queue_.push_back(s);
+        flushImu(t - IMU_DELAY_S);  // everything older than the delay can go out now
+        printStats();
     }
+
+    void writeHeader(double t) {
+        mapping::Config config;
+        config.camera = {opt_.fx, opt_.fy, opt_.cx, opt_.cy, opt_.baseline};
+        config.imu_pose = true;
+        config.matcher = opt_.sgbm ? stereo::MatcherAlgorithm::Sgbm : stereo::MatcherAlgorithm::Bm;
+        config.disparities = opt_.disparities;
+        config.block_size = opt_.block;
+        config.max_depth_m = 20.0f;
+        // at rest the accelerometer measures -gravity (initial pose = identity, IMU = camera axes)
+        config.gravity = -accel_sum_ / STATIONARY_SAMPLES;
+        config.initial_time = t;
+        gyro_bias_ = gyro_sum_ / STATIONARY_SAMPLES;
+        last_out_s_ = t;
+        started_ = true;
+        if (!writeStreamHeader(std::cout, config, cv::Size(WIDTH, HEIGHT)) || !std::cout.flush())
+            throw std::runtime_error("Cannot write mapper stream header");
+        std::cerr << "[bridge] stationary start done: |g| = " << cv::norm(config.gravity)
+                  << " m/s^2 (expect ~9.8), gyro bias = " << gyro_bias_ << " rad/s\n";
+    }
+
+    // write queued IMU samples up to time t
+    void flushImu(double t) {
+        while (!imu_queue_.empty() && imu_queue_.front().time <= t) {
+            mapping::StreamEvent event{};
+            event.kind = mapping::StreamEvent::Kind::Imu;
+            event.imu = imu_queue_.front();
+            imu_queue_.pop_front();
+            last_out_s_ = event.imu.time;
+            if (!writeStreamEvent(std::cout, event))
+                throw std::runtime_error("Cannot write mapper stream");
+        }
+        if (!std::cout.flush()) throw std::runtime_error("Cannot write mapper stream");
+    }
+
+    // FRAMES: pair left/right, then write in time order
+    void handleFrame(int cam, CameraFrame frame) {
+        const int other = 1 - cam;
+        if (latest_[cam]) ++unpaired_;  // previous frame of this camera never got a partner
+        latest_[cam] = std::move(frame);
+        if (!latest_[other]) return;
+        const double t_this = latest_[cam]->ts * 1e-6;
+        const double t_other = latest_[other]->ts * 1e-6;
+        if (std::abs(t_this - t_other) > opt_.max_skew_s) {
+            // too far apart: the older one will never get a partner, drop it
+            if (t_other < t_this) latest_[other].reset();
+            else latest_[cam].reset();
+            ++unpaired_;
+            return;
+        }
+        const int left = opt_.swap ? 1 : 0;
+        writePair(*latest_[left], *latest_[1 - left], std::max(t_this, t_other));
+        latest_[0].reset();
+        latest_[1].reset();
+    }
+
+    void writePair(const CameraFrame& left, const CameraFrame& right, double t) {
+        if (!started_ || t < last_out_s_) {  // before the header, or IMU already written past it
+            ++late_;
+            return;
+        }
+        flushImu(t);  // IMU samples before the frame go first
+        mapping::StreamEvent event{};
+        event.kind = mapping::StreamEvent::Kind::Frame;
+        event.frame_number = pairs_++;
+        event.frame.time = t;
+        cv::cvtColor(left.y, event.frame.left, cv::COLOR_GRAY2BGR);  // mapper wants BGR left
+        event.frame.right = right.y;
+        last_out_s_ = t;
+        if (!writeStreamEvent(std::cout, event) || !std::cout.flush())
+            throw std::runtime_error("Cannot write mapper stream");
+    }
+
+    Options opt_;
+    CameraAssembler cams_[2];
+    std::optional<CameraFrame> latest_[2];
+    std::deque<mapping::ImuSample> imu_queue_;
+
+    bool started_ = false, have_imu_ = false;
+    int stationary_count_ = 0;
+    cv::Vec3d accel_sum_{}, gyro_sum_{}, gyro_bias_{};
+    double latest_imu_s_ = 0, last_out_s_ = 0, last_stats_s_ = 0;
+
+    long imu_count_ = 0, frames_[2] = {0, 0};
+    int pairs_ = 0, unpaired_ = 0, late_ = 0, resyncs_ = 0;
+    size_t skipped_ = 0;
+};
+
+Options parseOptions(int argc, char** argv) {
+    Options o;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        auto value = [&]() -> std::string {
+            if (i + 1 >= argc) throw std::runtime_error("Missing value for " + arg);
+            return argv[++i];
+        };
+        if (arg == "--capture") { o.capture = true; o.device = value(); }
+        else if (arg == "--baud") o.baud = std::stoi(value());
+        else if (arg == "--fx") o.fx = std::stod(value());
+        else if (arg == "--fy") o.fy = std::stod(value());
+        else if (arg == "--cx") o.cx = std::stod(value());
+        else if (arg == "--cy") o.cy = std::stod(value());
+        else if (arg == "--baseline") o.baseline = std::stod(value());
+        else if (arg == "--disparities") o.disparities = std::stoi(value());
+        else if (arg == "--block") o.block = std::stoi(value());
+        else if (arg == "--max-skew-ms") o.max_skew_s = std::stod(value()) * 1e-3;
+        else if (arg == "--sgbm") o.sgbm = true;
+        else if (arg == "--swap") o.swap = true;
+        else if (!arg.empty() && arg[0] != '-' && o.device.empty()) o.device = arg;
+        else throw std::runtime_error("Unknown option " + arg);
+    }
+    if (o.device.empty()) throw std::runtime_error("No UART device or capture file given");
+    if (o.disparities < 16 || o.disparities % 16 || o.block < 5 || o.block % 2 == 0 ||
+        WIDTH <= o.disparities + o.block)
+        throw std::runtime_error("Matcher settings don't fit a 160x120 image");
+    return o;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    const bool capture = argc == 3 && std::string(argv[1]) == "--capture";
-    if (argc != 2 && !capture) {
-        std::cerr << "Usage: uart_bridge DEVICE | uart_bridge --capture FILE\n";
-        return 1;
-    }
+    std::ios::sync_with_stdio(false);
     try {
-        const int fd = open(argv[capture ? 2 : 1], O_RDONLY | O_NOCTTY);
-        if (fd < 0) serialError("open UART input");
-        if (!capture) configureSerial(fd);
-        if (!writeImuStreamHeader(std::cout) || !std::cout.flush())
-            throw std::runtime_error("Cannot write mapper stream header");
-        readPackets(fd, capture);
+        const Options options = parseOptions(argc, argv);
+        const int fd = open(options.device.c_str(), O_RDONLY | O_NOCTTY);
+        if (fd < 0) systemError("open UART input");
+        if (!options.capture) configureSerial(fd, options.baud);
+        std::cerr << "[bridge] reading " << options.device
+                  << (options.capture ? " (capture)" : "")
+                  << "; keep the device still for the first " << STATIONARY_SAMPLES
+                  << " IMU samples\n";
+
+        Bridge bridge(options);
+        std::vector<uint8_t> buffer;
+        uint8_t chunk[65536];
+        for (;;) {
+            const ssize_t n = read(fd, chunk, sizeof(chunk));
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) systemError("read UART");
+            if (n == 0) {
+                if (!options.capture) throw std::runtime_error("Serial device disconnected");
+                break;  // end of capture file
+            }
+            buffer.insert(buffer.end(), chunk, chunk + n);
+            bridge.parse(buffer);
+        }
+        bridge.finish();
+        bridge.printStats(true);
         close(fd);
     } catch (const std::exception& error) {
-        std::cerr << error.what() << '\n';
+        std::cerr << "Usage: uart_bridge DEVICE | --capture FILE [--fx F --fy F --cx F --cy F "
+                     "--baseline M --disparities N --block N --sgbm --max-skew-ms T --swap --baud B]\n"
+                  << error.what() << '\n';
         return 1;
     }
 }

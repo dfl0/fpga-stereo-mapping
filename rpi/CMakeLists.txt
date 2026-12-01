@@ -43,6 +43,9 @@ add_executable(tartanair_feed
 target_include_directories(tartanair_feed PRIVATE ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(tartanair_feed PRIVATE ${OpenCV_LIBS})
 
+# Ubuntu's VTK 9.1 links against MPI::MPI_C, which only exists once MPI's C part is found
+enable_language(C)
+find_package(MPI QUIET COMPONENTS C)
 find_package(VTK QUIET COMPONENTS CommonCore CommonDataModel
     RenderingCore RenderingOpenGL2 InteractionStyle)
 if(VTK_FOUND)
