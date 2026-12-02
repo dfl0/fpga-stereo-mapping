@@ -47,7 +47,7 @@ target_link_libraries(tartanair_feed PRIVATE ${OpenCV_LIBS})
 enable_language(C)
 find_package(MPI QUIET COMPONENTS C)
 find_package(VTK QUIET COMPONENTS CommonCore CommonDataModel
-    RenderingCore RenderingOpenGL2 InteractionStyle)
+    RenderingCore RenderingOpenGL2 RenderingAnnotation RenderingFreeType InteractionStyle InteractionWidgets)
 if(VTK_FOUND)
     if(TARGET tartanair_cloud)
         target_sources(tartanair_cloud PRIVATE src/cloud_viewer.cpp)

@@ -9,6 +9,7 @@ class StdinSource {
 public:
     enum class Poll { Ready, Waiting, Finished, Error };
 
+    cv::Size imageSize() const { return {width_, height_}; }
     bool imuOnly() const { return width_ == 0; }
     ~StdinSource();
     bool open(mapping::Config& config, std::string& error);

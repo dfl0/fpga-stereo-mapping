@@ -34,6 +34,8 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
@@ -47,12 +49,13 @@
 #include <unistd.h>
 
 #include <opencv2/imgproc.hpp>
+#include <opencv2/imgcodecs.hpp>
 
 #include "stream_writer.hpp"
+#include "stereo_rig.hpp"
 
 namespace {
 
-// PROTOCOL (must match the FPGA)
 constexpr std::array<uint8_t, 4> MAGIC{0xA5, 0x5A, 0xC3, 0x3C};
 constexpr uint8_t TYPE_IMU = 0x01, TYPE_CAM1 = 0x02, TYPE_CAM2 = 0x03;
 constexpr int WIDTH = 160, HEIGHT = 120;
@@ -60,21 +63,22 @@ constexpr size_t HEADER_BYTES = 4 + 1 + 8;               // magic | type | ts
 constexpr size_t IMU_PACKET_BYTES = HEADER_BYTES + 12;   // + imu data
 constexpr size_t CAM_PACKET_BYTES = HEADER_BYTES + 1 + WIDTH;  // + row | Y row
 
-// IMU scale (must match the ICM-20948 config: ±2 g, ±250 dps)
-constexpr double ACCEL_SCALE = 9.80665 / 16384.0;       // LSB -> m/s²
+// ICM-20948 full-scale ranges: +/-2 g, +/-250 deg/s
+constexpr double ACCEL_SCALE = 9.80665 / 16384.0;       // LSB -> m/s^2
 constexpr double GYRO_SCALE = CV_PI / (180.0 * 131.0);  // LSB -> rad/s
 
-// BRIDGE SETTINGS
 constexpr int STATIONARY_SAMPLES = 100;   // ~1 s at 100 Hz
-constexpr double IMU_DELAY_S = 0.25;      // how long IMU samples are held back for frames
+constexpr double IMU_DELAY_S = 0.25;      // hold IMU samples until earlier camera frames can arrive
 constexpr double STATS_PERIOD_S = 5.0;
 
 struct Options {
     std::string device;
+    std::string pair_dir, rig_path;
     bool capture = false;
     int baud = 12'000'000;
-    double fx = 140, fy = 140, cx = WIDTH / 2.0, cy = HEIGHT / 2.0;  // TODO: calibrate
-    double baseline = 0.06;                                          // TODO: measure
+    // fallback geometry for streams without a rig calibration
+    double fx = 140, fy = 140, cx = WIDTH / 2.0, cy = HEIGHT / 2.0;
+    double baseline = 0.06;
     int disparities = 32, block = 11;
     bool sgbm = false, swap = false;
     double max_skew_s = 0.020;
@@ -84,7 +88,6 @@ void systemError(const char* operation) {
     throw std::system_error(errno, std::generic_category(), operation);
 }
 
-// SERIAL SETUP
 // termios2 is used so any baud rate works (plain termios stops at 4 Mbaud)
 void configureSerial(int fd, int baud) {
     termios2 tio{};
@@ -110,7 +113,6 @@ int16_t readI16(const uint8_t* p) {
     return static_cast<int16_t>((p[0] << 8) | p[1]);
 }
 
-// FRAME ASSEMBLY (one camera)
 struct CameraFrame {
     uint64_t ts = 0;
     cv::Mat y;  // HEIGHT x WIDTH, CV_8UC1
@@ -120,7 +122,6 @@ class CameraAssembler {
 public:
     CameraAssembler() : rows_(HEIGHT, WIDTH, CV_8UC1) {}
 
-    // returns a complete frame when one finishes
     std::optional<CameraFrame> addRow(uint64_t ts, int row, const uint8_t* data) {
         std::optional<CameraFrame> done;
         if (collecting_ && ts != ts_) done = finish();  // new frame started
@@ -161,12 +162,19 @@ private:
     bool collecting_ = false;
 };
 
-// BRIDGE
 class Bridge {
 public:
-    explicit Bridge(const Options& options) : opt_(options) {}
+    explicit Bridge(const Options& options) : opt_(options) {
+        if (!opt_.rig_path.empty() && opt_.pair_dir.empty()) {
+            cv::Size raw(WIDTH, HEIGHT);
+            rig_.emplace(opt_.rig_path, raw, raw);
+            if (rig_->size.width <= opt_.disparities + opt_.block)
+                throw std::runtime_error("Matcher settings do not fit the rectified image");
+        }
+    }
 
-    // parse every complete packet in buffer (consumes bytes in place)
+    bool pairSaved() const { return !opt_.pair_dir.empty() && pairs_ != 0; }
+
     void parse(std::vector<uint8_t>& buffer) {
         size_t pos = 0;
         for (;;) {
@@ -198,6 +206,7 @@ public:
             if (buffer.size() - pos < size) break;  // wait for the rest of the packet
             handlePacket(type, buffer.data() + pos);
             pos += size;
+            if (pairSaved()) break;
         }
         buffer.erase(buffer.begin(), buffer.begin() + pos);
     }
@@ -222,7 +231,7 @@ private:
         const uint64_t ts = readU64(p + MAGIC.size() + 1);
         const uint8_t* body = p + HEADER_BYTES;
         if (type == TYPE_IMU) {
-            handleImu(ts, body);
+            if (opt_.pair_dir.empty()) handleImu(ts, body);
         } else {
             const int cam = (type == TYPE_CAM1) ? 0 : 1;
             if (auto frame = cams_[cam].addRow(ts, body[0], body + 1)) {
@@ -232,7 +241,6 @@ private:
         }
     }
 
-    // IMU
     void handleImu(uint64_t ts, const uint8_t* body) {
         const double t = ts * 1e-6;
         if (have_imu_ && t <= latest_imu_s_) return;  // out of order / FPGA reset
@@ -247,7 +255,11 @@ private:
             s.angular_velocity[i] = readI16(body + 6 + 2 * i) * GYRO_SCALE;
         }
 
-        // stationary start: average, then write the header
+        if (rig_) {
+            s.acceleration = rig_->imuInMapperAxes(s.acceleration);
+            s.angular_velocity = rig_->imuInMapperAxes(s.angular_velocity);
+        }
+
         if (!started_) {
             accel_sum_ += s.acceleration;
             gyro_sum_ += s.angular_velocity;
@@ -258,31 +270,31 @@ private:
 
         s.angular_velocity -= gyro_bias_;
         imu_queue_.push_back(s);
-        flushImu(t - IMU_DELAY_S);  // everything older than the delay can go out now
+        flushImu(t - IMU_DELAY_S);
         printStats();
     }
 
     void writeHeader(double t) {
         mapping::Config config;
         config.camera = {opt_.fx, opt_.fy, opt_.cx, opt_.cy, opt_.baseline};
+        if (rig_) config.camera = {rig_->fx, rig_->fy, rig_->cx, rig_->cy, rig_->baseline};
         config.imu_pose = true;
         config.matcher = opt_.sgbm ? stereo::MatcherAlgorithm::Sgbm : stereo::MatcherAlgorithm::Bm;
         config.disparities = opt_.disparities;
         config.block_size = opt_.block;
         config.max_depth_m = 20.0f;
-        // at rest the accelerometer measures -gravity (initial pose = identity, IMU = camera axes)
+        // at rest the accelerometer measures -gravity in the initial pose
         config.gravity = -accel_sum_ / STATIONARY_SAMPLES;
         config.initial_time = t;
         gyro_bias_ = gyro_sum_ / STATIONARY_SAMPLES;
         last_out_s_ = t;
         started_ = true;
-        if (!writeStreamHeader(std::cout, config, cv::Size(WIDTH, HEIGHT)) || !std::cout.flush())
+        if (!writeStreamHeader(std::cout, config, rig_ ? rig_->size : cv::Size(WIDTH, HEIGHT)) || !std::cout.flush())
             throw std::runtime_error("Cannot write mapper stream header");
         std::cerr << "[bridge] stationary start done: |g| = " << cv::norm(config.gravity)
                   << " m/s^2 (expect ~9.8), gyro bias = " << gyro_bias_ << " rad/s\n";
     }
 
-    // write queued IMU samples up to time t
     void flushImu(double t) {
         while (!imu_queue_.empty() && imu_queue_.front().time <= t) {
             mapping::StreamEvent event{};
@@ -296,7 +308,6 @@ private:
         if (!std::cout.flush()) throw std::runtime_error("Cannot write mapper stream");
     }
 
-    // FRAMES: pair left/right, then write in time order
     void handleFrame(int cam, CameraFrame frame) {
         const int other = 1 - cam;
         if (latest_[cam]) ++unpaired_;  // previous frame of this camera never got a partner
@@ -318,6 +329,20 @@ private:
     }
 
     void writePair(const CameraFrame& left, const CameraFrame& right, double t) {
+        if (!opt_.pair_dir.empty()) {
+            const std::filesystem::path dir(opt_.pair_dir);
+            if (!std::filesystem::create_directory(dir))
+                throw std::runtime_error("Pair directory already exists: " + opt_.pair_dir);
+            if (!cv::imwrite((dir / "left.png").string(), left.y) ||
+                !cv::imwrite((dir / "right.png").string(), right.y))
+                throw std::runtime_error("Cannot save stereo pair");
+            std::ofstream times(dir / "timestamps.csv");
+            times << "left_us,right_us\n" << left.ts << ',' << right.ts << '\n';
+            times.close();
+            if (!times) throw std::runtime_error("Cannot save pair timestamps");
+            ++pairs_;
+            return;
+        }
         if (!started_ || t < last_out_s_) {  // before the header, or IMU already written past it
             ++late_;
             return;
@@ -327,14 +352,15 @@ private:
         event.kind = mapping::StreamEvent::Kind::Frame;
         event.frame_number = pairs_++;
         event.frame.time = t;
-        cv::cvtColor(left.y, event.frame.left, cv::COLOR_GRAY2BGR);  // mapper wants BGR left
-        event.frame.right = right.y;
+        cv::cvtColor(rig_ ? rig_->left(left.y) : left.y, event.frame.left, cv::COLOR_GRAY2BGR);
+        event.frame.right = rig_ ? rig_->right(right.y) : right.y;
         last_out_s_ = t;
         if (!writeStreamEvent(std::cout, event) || !std::cout.flush())
             throw std::runtime_error("Cannot write mapper stream");
     }
 
     Options opt_;
+    std::optional<stereo::Rig> rig_;
     CameraAssembler cams_[2];
     std::optional<CameraFrame> latest_[2];
     std::deque<mapping::ImuSample> imu_queue_;
@@ -351,13 +377,18 @@ private:
 
 Options parseOptions(int argc, char** argv) {
     Options o;
+    bool manual_geometry = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         auto value = [&]() -> std::string {
             if (i + 1 >= argc) throw std::runtime_error("Missing value for " + arg);
             return argv[++i];
         };
+        if (arg == "--fx" || arg == "--fy" || arg == "--cx" || arg == "--cy" || arg == "--baseline")
+            manual_geometry = true;
         if (arg == "--capture") { o.capture = true; o.device = value(); }
+        else if (arg == "--rig") o.rig_path = value();
+        else if (arg == "--save-pair") o.pair_dir = value();
         else if (arg == "--baud") o.baud = std::stoi(value());
         else if (arg == "--fx") o.fx = std::stod(value());
         else if (arg == "--fy") o.fy = std::stod(value());
@@ -372,6 +403,8 @@ Options parseOptions(int argc, char** argv) {
         else if (!arg.empty() && arg[0] != '-' && o.device.empty()) o.device = arg;
         else throw std::runtime_error("Unknown option " + arg);
     }
+    if (manual_geometry && !o.rig_path.empty())
+        throw std::runtime_error("Use either --rig or manual camera geometry");
     if (o.device.empty()) throw std::runtime_error("No UART device or capture file given");
     if (o.disparities < 16 || o.disparities % 16 || o.block < 5 || o.block % 2 == 0 ||
         WIDTH <= o.disparities + o.block)
@@ -389,14 +422,16 @@ int main(int argc, char** argv) {
         if (fd < 0) systemError("open UART input");
         if (!options.capture) configureSerial(fd, options.baud);
         std::cerr << "[bridge] reading " << options.device
-                  << (options.capture ? " (capture)" : "")
-                  << "; keep the device still for the first " << STATIONARY_SAMPLES
+                  << (options.capture ? " (capture)" : "");
+        if (!options.pair_dir.empty())
+            std::cerr << "; saving one raw stereo pair to " << options.pair_dir << '\n';
+        else std::cerr << "; keep the device still for the first " << STATIONARY_SAMPLES
                   << " IMU samples\n";
 
         Bridge bridge(options);
         std::vector<uint8_t> buffer;
         uint8_t chunk[65536];
-        for (;;) {
+        while (!bridge.pairSaved()) {
             const ssize_t n = read(fd, chunk, sizeof(chunk));
             if (n < 0 && errno == EINTR) continue;
             if (n < 0) systemError("read UART");
@@ -409,9 +444,11 @@ int main(int argc, char** argv) {
         }
         bridge.finish();
         bridge.printStats(true);
+        if (!options.pair_dir.empty() && !bridge.pairSaved())
+            throw std::runtime_error("Input ended without a complete stereo pair");
         close(fd);
     } catch (const std::exception& error) {
-        std::cerr << "Usage: uart_bridge DEVICE | --capture FILE [--fx F --fy F --cx F --cy F "
+        std::cerr << "Usage: uart_bridge DEVICE | --capture FILE [--rig FILE --save-pair NEW_DIR --fx F --fy F --cx F --cy F "
                      "--baseline M --disparities N --block N --sgbm --max-skew-ms T --swap --baud B]\n"
                   << error.what() << '\n';
         return 1;

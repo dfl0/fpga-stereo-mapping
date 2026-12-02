@@ -10,6 +10,7 @@
 
 class vtkActor;
 class vtkCellArray;
+class vtkOrientationMarkerWidget;
 class vtkPoints;
 class vtkPolyData;
 class vtkRenderWindow;
@@ -23,6 +24,7 @@ public:
         int number = 0;
         std::array<float, 3> position{};
         std::optional<std::array<float, 3>> truth_position;
+        std::string status;
     };
 
     CloudViewer();
@@ -55,7 +57,8 @@ private:
                         double red, double green, double blue);
     void showTrajectory(Trajectory& trajectory, std::size_t index);
     void showThroughFrameAt(std::size_t actor_index,
-                            std::size_t pose_index, int frame, bool imu_only = false);
+                            std::size_t pose_index, int frame, bool imu_only = false,
+                            const std::string& status = {});
 
     vtkSmartPointer<vtkPoints> points_;
     vtkSmartPointer<vtkCellArray> vertices_;
@@ -67,6 +70,7 @@ private:
     vtkSmartPointer<vtkRenderer> renderer_;
     vtkSmartPointer<vtkRenderWindow> window_;
     vtkSmartPointer<vtkRenderWindowInteractor> interactor_;
+    vtkSmartPointer<vtkOrientationMarkerWidget> orientation_marker_;
     bool window_open_ = false;
     bool camera_set_ = false;
 };

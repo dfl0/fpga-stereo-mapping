@@ -5,10 +5,12 @@
 #include <utility>
 
 #include <vtkActor.h>
+#include <vtkAxesActor.h>
 #include <vtkCallbackCommand.h>
 #include <vtkCellArray.h>
 #include <vtkCommand.h>
 #include <vtkInteractorStyleTrackballCamera.h>
+#include <vtkOrientationMarkerWidget.h>
 #include <vtkPointData.h>
 #include <vtkPoints.h>
 #include <vtkPolyData.h>
@@ -25,7 +27,8 @@ CloudViewer::CloudViewer()
       colors_(vtkSmartPointer<vtkUnsignedCharArray>::New()),
       renderer_(vtkSmartPointer<vtkRenderer>::New()),
       window_(vtkSmartPointer<vtkRenderWindow>::New()),
-      interactor_(vtkSmartPointer<vtkRenderWindowInteractor>::New()) {
+      interactor_(vtkSmartPointer<vtkRenderWindowInteractor>::New()),
+      orientation_marker_(vtkSmartPointer<vtkOrientationMarkerWidget>::New()) {
     points_->SetDataTypeToFloat();
     colors_->SetNumberOfComponents(3);
     colors_->SetName("RGB");
@@ -37,6 +40,18 @@ CloudViewer::CloudViewer()
     interactor_->SetRenderWindow(window_);
     interactor_->SetInteractorStyle(
         vtkSmartPointer<vtkInteractorStyleTrackballCamera>::New());
+
+    // viewer coordinates are (right, up, back) relative to the initial pose
+    auto axes = vtkSmartPointer<vtkAxesActor>::New();
+    axes->SetXAxisLabelText("Right");
+    axes->SetYAxisLabelText("Up");
+    axes->SetZAxisLabelText("Back");
+    orientation_marker_->SetOrientationMarker(axes);
+    orientation_marker_->SetInteractor(interactor_);
+    orientation_marker_->SetDefaultRenderer(renderer_);
+    orientation_marker_->SetViewport(0.01, 0.01, 0.17, 0.17);
+    orientation_marker_->SetEnabled(1);
+    orientation_marker_->InteractiveOff();
 }
 
 void CloudViewer::addPoint(float x, float y, float z,
@@ -88,7 +103,7 @@ void CloudViewer::appendFrames(
     }
     if (!imu_only) finishFrame();
     showThroughFrameAt(batch, active_trajectory_.positions.size() - 1,
-                       frames.back().number, imu_only);
+                       frames.back().number, imu_only, frames.back().status);
 }
 
 void CloudViewer::makeTrajectory(
@@ -179,7 +194,7 @@ void CloudViewer::showThroughFrame(std::size_t index, int frame) {
 }
 
 void CloudViewer::showThroughFrameAt(
-    std::size_t actor_index, std::size_t pose_index, int frame, bool imu_only) {
+    std::size_t actor_index, std::size_t pose_index, int frame, bool imu_only, const std::string& status) {
     if ((!imu_only && actor_index >= actors_.size()) ||
         pose_index >= active_trajectory_.positions.size() ||
         interactor_->GetDone()) {
@@ -201,11 +216,12 @@ void CloudViewer::showThroughFrameAt(
         camera_set_ = true;
     }
     renderer_->ResetCameraClippingRange();
-    const std::string title = std::string(imu_only ? "IMU trajectory - sample " : "Growing point cloud - frame ") +
+    std::string title = std::string(imu_only ? "IMU trajectory - sample " : "Growing point cloud - frame ") +
         std::to_string(frame) + " (" + std::to_string(pose_index + 1) + "/" +
         std::to_string(active_trajectory_.positions.size()) + ")" +
         (truth_trajectory_.positions.empty()
              ? " [trajectory: yellow]" : " [IMU: yellow, truth: cyan]");
+    if (!status.empty()) title = status + " | " + title;
     window_->SetWindowName(title.c_str());
     window_->Render();
     if (!window_open_) {

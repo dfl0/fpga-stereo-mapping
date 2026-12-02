@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstddef>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -12,6 +13,7 @@
 
 #include "display_window.hpp"
 #include "stereo_matcher.hpp"
+#include "stereo_rig.hpp"
 
 namespace {
 
@@ -38,7 +40,7 @@ void printUsage(const char* executable) {
     std::cerr << "Usage: " << executable
               << " <left-image> <right-image>"
               << " [ground-truth-disparity.pgm]"
-              << " [--gt-view left|right] [--matcher sgbm|bm]\n"
+              << " [--rig FILE] [--rotate-left cw|ccw] [--rotate-right cw|ccw] [--gt-view left|right] [--matcher sgbm|bm]\n"
               << "Ground truth must match the selected view (default: right)\n";
 }
 
@@ -54,10 +56,23 @@ int main(int argc, char* argv[]) {
 
     ReferenceView groundTruthView = ReferenceView::Right;
     MatcherAlgorithm algorithm = MatcherAlgorithm::Sgbm;
+    int rotateLeft = -1, rotateRight = -1;
+    std::string rigPath;
     std::vector<std::string> paths;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--gt-view") {
+        if (arg == "--rig") {
+            if (++i >= argc) { printUsage(argv[0]); return 2; }
+            rigPath = argv[i];
+        } else if (arg == "--rotate-left" || arg == "--rotate-right") {
+            if (++i >= argc || (std::string(argv[i]) != "cw" && std::string(argv[i]) != "ccw")) {
+                printUsage(argv[0]);
+                return 2;
+            }
+            int& rotation = arg == "--rotate-left" ? rotateLeft : rotateRight;
+            rotation = std::string(argv[i]) == "cw" ? cv::ROTATE_90_CLOCKWISE
+                                                    : cv::ROTATE_90_COUNTERCLOCKWISE;
+        } else if (arg == "--gt-view") {
             if (++i >= argc ||
                 (std::string(argv[i]) != "left" && std::string(argv[i]) != "right")) {
                 std::cerr << "--gt-view requires left or right\n";
@@ -93,9 +108,9 @@ int main(int argc, char* argv[]) {
     const bool validate = paths.size() == 3;
     const std::string groundTruthPath = validate ? paths[2] : "";
 
-    const cv::Mat left =
+    cv::Mat left =
         cv::imread(leftPath, cv::IMREAD_COLOR);
-    const cv::Mat right =
+    cv::Mat right =
         cv::imread(rightPath, cv::IMREAD_COLOR);
 
     if (left.empty()) {
@@ -110,6 +125,29 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    std::optional<stereo::Rig> rig;
+    cv::Mat rawPair;
+    if (!rigPath.empty()) {
+        if (validate || rotateLeft >= 0 || rotateRight >= 0) {
+            std::cerr << "--rig takes raw images without manual rotation or a ground-truth map\n";
+            return 2;
+        }
+        try {
+            rig.emplace(rigPath, left.size(), right.size());
+            cv::hconcat(left, right, rawPair);
+            left = rig->left(left);
+            right = rig->right(right);
+        } catch (const std::exception& e) {
+            std::cerr << e.what() << '\n';
+            return 1;
+        }
+    }
+    if (validate && (rotateLeft >= 0 || rotateRight >= 0)) {
+        std::cerr << "Rotation is only supported for pairs without ground truth\n";
+        return 2;
+    }
+    if (rotateLeft >= 0) cv::rotate(left, left, rotateLeft);
+    if (rotateRight >= 0) cv::rotate(right, right, rotateRight);
     if (left.size() != right.size()) {
         std::cerr << "Left and right images must have the same dimensions\n";
         return 1;
@@ -124,10 +162,11 @@ int main(int argc, char* argv[]) {
     cv::cvtColor(left, leftGray, cv::COLOR_BGR2GRAY);
     cv::cvtColor(right, rightGray, cv::COLOR_BGR2GRAY);
 
+    const int disparityRange = rig ? 32 : kNumDisparities;
     const DisparityResult leftDisparity = computeDisparity(
-        leftGray, rightGray, ReferenceView::Left, algorithm
+        leftGray, rightGray, ReferenceView::Left, algorithm, disparityRange
     );
-    const cv::Mat disparityColor = colorizeDisparity(leftDisparity);
+    const cv::Mat disparityColor = colorizeDisparity(leftDisparity, disparityRange);
 
     cv::Mat gtColor;
     cv::Mat errorColor;
@@ -319,6 +358,13 @@ int main(int argc, char* argv[]) {
 
     cv::Mat pairDisplay;
     cv::hconcat(left, right, pairDisplay);
+    if (rig) {
+        cv::namedWindow("Raw stereo pair", cv::WINDOW_NORMAL);
+        cv::imshow("Raw stereo pair", rawPair);
+        resizeForImagePixels("Raw stereo pair", rawPair.size());
+        for (int y = 16; y < left.rows; y += 16)
+            cv::line(pairDisplay, {0, y}, {pairDisplay.cols - 1, y}, {70, 155, 70});
+    }
     drawImageLabel(pairDisplay, "Left", {12, 36});
     drawImageLabel(pairDisplay, "Right", {left.cols + 12, 36});
 
@@ -329,10 +375,41 @@ int main(int argc, char* argv[]) {
     resizeForImagePixels(kPairWindowName, pairDisplay.size());
     resizeForImagePixels(kDisparityWindowName, disparityColor.size());
 
+    struct Probe {
+        const DisparityResult& disparity;
+        double focalBaseline;
+    } probe{leftDisparity, rig ? rig->fx * rig->baseline : 0};
+    if (rig) {
+        std::cout << "Click the disparity map for median depth in a 7x7 patch.\n";
+        cv::setMouseCallback(kDisparityWindowName, [](int event, int x, int y, int, void* data) {
+            if (event != cv::EVENT_LBUTTONDOWN) return;
+            const auto& probe = *static_cast<Probe*>(data);
+            const auto& d = probe.disparity;
+            const auto patch = cv::Rect(x - 3, y - 3, 7, 7) & cv::Rect({}, d.pixels.size());
+            std::vector<float> samples;
+            for (int row = patch.y; row < patch.br().y; ++row) {
+                for (int col = patch.x; col < patch.br().x; ++col) {
+                    float value = d.pixels.at<float>(row, col);
+                    if (!d.invalidMask.at<uchar>(row, col) && value > 0 && std::isfinite(value))
+                        samples.push_back(value);
+                }
+            }
+            if (samples.empty()) {
+                std::cout << "No valid disparity in this patch\n";
+                return;
+            }
+            std::sort(samples.begin(), samples.end());
+            float median = (samples[(samples.size()-1)/2] + samples[samples.size()/2]) / 2;
+            std::cout << "Patch (" << x << ", " << y << "): " << median << " px, "
+                      << probe.focalBaseline / median << " m (" << samples.size()
+                      << "/" << patch.area() << " valid pixels)\n";
+        }, &probe);
+    }
+
     std::cout
         << "Disparity computed using " << matcherName(algorithm) << ".\n"
         << "Minimum disparity: " << kMinDisparity << '\n'
-        << "Disparity search range: " << kNumDisparities
+        << "Disparity search range: " << disparityRange
         << " pixels\n"
         << "Press any key while an image window is focused to exit.\n";
 
